@@ -5,9 +5,12 @@ import { resolveAppEnv } from "../src/shared/env.mjs";
 import { connectMongo, disconnectMongo, pingMongo } from "./db.mjs";
 import { toSafeLogLine } from "./logger.mjs";
 import { JmemoModel } from "./models/jmemo-model.mjs";
+import { VaultEntryModel } from "./models/vault-entry-model.mjs";
 import { createNoteService } from "./services/note-service.mjs";
+import { createVaultService } from "./services/vault-service.mjs";
 import { runOrphanImageCleanup, scheduleOrphanImageCleanup } from "./services/orphan-image-cleaner.mjs";
 import { createMemoryNoteService } from "./services/memory-note-service.mjs";
+import { createMemoryVaultService } from "./services/memory-vault-service.mjs";
 
 const config = resolveAppEnv(process.env, { requireMongoUri: false });
 const uploadRootDir = resolve(process.cwd(), config.uploadDir);
@@ -37,6 +40,12 @@ const noteService = config.useMemoryService
       JmemoModel,
       imagesRootDir: uploadRootDir,
       logger: console
+    });
+
+const vaultService = config.useMemoryService
+  ? createMemoryVaultService()
+  : createVaultService({
+      VaultEntryModel
     });
 
 const authService = createAuthService({
@@ -80,6 +89,7 @@ if (!config.useMemoryService && config.mongoUri) {
 
 const app = createApp({
   noteService,
+  vaultService,
   uploadRootDir,
   authService,
   readinessCheck: async () => {

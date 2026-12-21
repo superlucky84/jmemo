@@ -4,6 +4,8 @@ import { resolve } from "node:path";
 import { existsSync } from "node:fs";
 import { createErrorMiddleware, createApiError } from "./errors.mjs";
 import { createJnoteRouter } from "./routes/jnote.mjs";
+import { createJpwRouter } from "./routes/jpw.mjs";
+import { createMemoryVaultService } from "./services/memory-vault-service.mjs";
 import { toSafeLogLine } from "./logger.mjs";
 import { createAuthService } from "./auth.mjs";
 
@@ -21,7 +23,7 @@ function asyncRoute(handler) {
   };
 }
 
-const API_PREFIXES = ["/auth", "/jnote", "/health", "/images"];
+const API_PREFIXES = ["/auth", "/jnote", "/jpw", "/health", "/images"];
 
 function isApiPath(pathname = "") {
   return API_PREFIXES.some((prefix) => pathname === prefix || pathname.startsWith(`${prefix}/`));
@@ -30,6 +32,7 @@ function isApiPath(pathname = "") {
 export function createApp(options = {}) {
   const {
     noteService,
+    vaultService = createMemoryVaultService(),
     readinessCheck = async () => ({ ok: true }),
     logger = console,
     uploadRootDir = resolve(process.cwd(), "images"),
@@ -196,6 +199,14 @@ export function createApp(options = {}) {
       noteService,
       uploadRootDir,
       requireWriteAuth
+    })
+  );
+
+  app.use(
+    "/jpw",
+    createJpwRouter({
+      vaultService,
+      requireAuth: requireWriteAuth
     })
   );
 

@@ -5,6 +5,7 @@ const ERROR_REGISTRY = {
   INVALID_ID_FORMAT: { status: 400, retryable: false },
   MISSING_REQUIRED_FIELD: { status: 400, retryable: false },
   NOTE_NOT_FOUND: { status: 404, retryable: false },
+  VAULT_ENTRY_NOT_FOUND: { status: 404, retryable: false },
   CONFLICT: { status: 409, retryable: false },
   UNAUTHORIZED: { status: 401, retryable: false },
   FILE_TOO_LARGE: { status: 413, retryable: false },

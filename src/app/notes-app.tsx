@@ -46,7 +46,8 @@ function isTextInputTarget(target: EventTarget | null) {
   return Boolean(target.closest(".monaco-editor"));
 }
 
-export const NotesApp = mount<{ api?: NotesApi }>((renew, props) => {
+export const NotesApp = mount<{ api?: NotesApi; onNavigate?: (path: string) => void }>(
+  (renew, props) => {
   const api = props.api ?? notesApi;
 
   const mode = state<ViewMode>("list", renew);
@@ -746,9 +747,25 @@ export const NotesApp = mount<{ api?: NotesApi }>((renew, props) => {
         >
           {mode.v !== "write" ? (
             <aside className="sidebar flex min-h-0 flex-col gap-3 overflow-hidden border-r border-slate-800 bg-slate-950/90 p-4 backdrop-blur max-[980px]:border-r-0 max-[980px]:border-b">
-              <div className="panel-title">
-                <h1 className="text-2xl font-semibold tracking-wide text-slate-100">jmemo</h1>
-                <p className="text-xs text-slate-400">lithent refactor</p>
+              <div className="panel-title flex items-start justify-between gap-2">
+                <div>
+                  <h1 className="text-2xl font-semibold tracking-wide text-slate-100">jmemo</h1>
+                  <p className="text-xs text-slate-400">lithent refactor</p>
+                </div>
+                <button
+                  type="button"
+                  className="rounded-lg border border-slate-700 bg-slate-900 px-2.5 py-1 text-xs font-medium text-slate-300 transition cursor-pointer hover:border-blue-500/70 hover:text-blue-200"
+                  title="암호 금고 (/pw)"
+                  onClick={() => {
+                    if (props.onNavigate) {
+                      props.onNavigate("/pw");
+                    } else if (typeof window !== "undefined") {
+                      window.location.href = "/pw";
+                    }
+                  }}
+                >
+                  /pw
+                </button>
               </div>
 
               <div className="toolbar grid grid-cols-[minmax(0,1fr)_auto_auto] gap-2">
