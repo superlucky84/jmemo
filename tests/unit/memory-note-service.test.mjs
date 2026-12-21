@@ -28,23 +28,36 @@ describe("createMemoryNoteService", () => {
     expect(deleted).toEqual({ result: true });
   });
 
-  it("supports OR tag search and pagination", async () => {
+  it("supports full-text AND search, weighting, snippets, sort, and pagination", async () => {
     const service = createMemoryNoteService();
 
     await service.createNote({
-      title: "first",
-      note: "1",
-      category: ["alpha"]
+      title: "Body Match Only",
+      note: "This paragraph explains docker deploy steps in detail.",
+      category: ["ops"]
     });
     await service.createNote({
-      title: "second",
-      note: "2",
-      category: ["beta"]
+      title: "Docker Deploy Guide",
+      note: "Quick checklist",
+      category: ["infra"]
     });
 
-    const searched = await service.listNotes({ searchString: "alpha gamma" });
-    expect(searched).toHaveLength(1);
-    expect(searched[0].title).toBe("first");
+    // Multi-word AND across title/tag/body
+    const searched = await service.listNotes({ searchString: "docker deploy" });
+    expect(searched).toHaveLength(2);
+    // Title match ranks higher than body-only match
+    expect(searched[0].title).toBe("Docker Deploy Guide");
+    expect(searched[1].title).toBe("Body Match Only");
+    expect(searched[1].snippet).toContain("docker deploy");
+
+    // Non-matching AND token filters out
+    const narrow = await service.listNotes({ searchString: "docker nonexistent" });
+    expect(narrow).toHaveLength(0);
+
+    // Sort by title
+    const sortedByTitle = await service.listNotes({ sort: "title" });
+    expect(sortedByTitle[0].title).toBe("Body Match Only");
+    expect(sortedByTitle[1].title).toBe("Docker Deploy Guide");
 
     const paged = await service.listNotes({ page: 1, pageSize: 1 });
     expect(paged.items).toHaveLength(1);

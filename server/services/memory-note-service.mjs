@@ -1,5 +1,14 @@
 import { createApiError } from "../errors.mjs";
-import { cleanupRemovedImages, escapeRegExp, parseSearchTokens, serializeNote, toTagArray } from "../utils/note-utils.mjs";
+import {
+  buildNoteSnippet,
+  cleanupRemovedImages,
+  compareNotesWithOptions,
+  matchesAllSearchTokens,
+  normalizeSortKey,
+  parseSearchTokens,
+  serializeNote,
+  toTagArray
+} from "../utils/note-utils.mjs";
 
 function isValidHexObjectId(value) {
   return typeof value === "string" && /^[0-9a-f]{24}$/i.test(value);
@@ -90,28 +99,26 @@ function createIdGenerator() {
   };
 }
 
-function matchesSearch(note, searchString) {
-  const tokens = parseSearchTokens(searchString);
-  if (tokens.length === 0) {
-    return true;
+function resolveSortKey(rawSort) {
+  const sortKey = normalizeSortKey(rawSort);
+  if (!sortKey) {
+    throw createApiError("VALIDATION_ERROR", {
+      message: "sort must be one of moddate, regdate, title",
+      details: { field: "sort" }
+    });
   }
-
-  const titlePattern = new RegExp(tokens.map(escapeRegExp).join("|"), "i");
-  return titlePattern.test(note.title) || note.category.some((tag) => tokens.includes(tag));
+  return sortKey;
 }
 
-function sortNotes(items) {
-  return [...items].sort((a, b) => {
-    if (a.favorite !== b.favorite) {
-      return Number(b.favorite) - Number(a.favorite);
+function serializeWithSnippet(note, tokens) {
+  const serialized = serializeNote(note);
+  if (tokens.length > 0) {
+    const snippet = buildNoteSnippet(note.note, tokens);
+    if (snippet) {
+      serialized.snippet = snippet;
     }
-
-    if (a.moddate !== b.moddate) {
-      return b.moddate.localeCompare(a.moddate);
-    }
-
-    return b._id.localeCompare(a._id);
-  });
+  }
+  return serialized;
 }
 
 export function createMemoryNoteService(options = {}) {
@@ -140,14 +147,20 @@ export function createMemoryNoteService(options = {}) {
 
     async listNotes(query = {}) {
       const pagination = parsePaginationOptions(query);
-      const matched = sortNotes([...store.values()].filter((note) => matchesSearch(note, query.searchString)));
+      const sortKey = resolveSortKey(query.sort);
+      const tokens = parseSearchTokens(query.searchString);
+      const matched = [...store.values()]
+        .filter((note) => matchesAllSearchTokens(note, tokens))
+        .sort((a, b) => compareNotesWithOptions(a, b, { tokens, sortKey }));
 
       if (!pagination) {
-        return matched.map(serializeNote);
+        return matched.map((note) => serializeWithSnippet(note, tokens));
       }
 
       const skip = (pagination.page - 1) * pagination.pageSize;
-      const paged = matched.slice(skip, skip + pagination.pageSize).map(serializeNote);
+      const paged = matched
+        .slice(skip, skip + pagination.pageSize)
+        .map((note) => serializeWithSnippet(note, tokens));
       return {
         items: paged,
         page: pagination.page,
@@ -172,7 +185,10 @@ export function createMemoryNoteService(options = {}) {
         _id: note._id,
         title: note.title,
         note: note.note,
-        category: [...note.category]
+        category: [...note.category],
+        favorite: Boolean(note.favorite),
+        regdate: note.regdate,
+        moddate: note.moddate
       };
     },
 

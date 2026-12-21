@@ -101,8 +101,12 @@ describe("notesApi integration with express backend", () => {
     expect(created._id).toMatch(/^[0-9a-f]{24}$/);
     expect(created.category).toEqual(["phase7", "clientserver"]);
 
-    const listed = await notesApi.listNotes({ searchString: "phase7 unknown" });
+    const listed = await notesApi.listNotes({ searchString: "phase7 integration" });
     expect(listed.some((item) => item._id === created._id)).toBe(true);
+    expect(listed[0].snippet).toContain("integration");
+
+    const miss = await notesApi.listNotes({ searchString: "phase7 unknown" });
+    expect(miss).toHaveLength(0);
 
     const detail = await notesApi.getNote(created._id);
     expect(detail.note).toContain("integration");

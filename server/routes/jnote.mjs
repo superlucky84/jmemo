@@ -135,6 +135,7 @@ export function createJnoteRouter(options = {}) {
     asyncRoute(async (req, res) => {
       const result = await noteService.listNotes({
         searchString: req.query.searchString,
+        sort: req.query.sort,
         page: req.query.page,
         pageSize: req.query.pageSize
       });

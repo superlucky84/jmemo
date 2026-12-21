@@ -43,25 +43,26 @@ test.describe.serial("jmemo integration api scenarios", () => {
     expect(await deleted.json()).toEqual({ result: true });
   });
 
-  test("scenario-2: tag OR search and pagination", async ({ request }) => {
+  test("scenario-2: full-text AND search and pagination", async ({ request }) => {
     const a = await createNote(request, {
       title: uniqueTitle("phase7-tag-a"),
-      note: "A",
+      note: "alpha body details",
       category: ["alpha"]
     });
     const b = await createNote(request, {
       title: uniqueTitle("phase7-tag-b"),
-      note: "B",
+      note: "beta body details",
       category: ["beta"]
     });
 
     const searched = await request.get(`${API_BASE_URL}/jnote/read`, {
-      params: { searchString: "alpha gamma" }
+      params: { searchString: "alpha details" }
     });
     expect(searched.ok()).toBeTruthy();
     const searchPayload = await searched.json();
     const list = Array.isArray(searchPayload) ? searchPayload : searchPayload.items;
     expect(list.some((item: { _id: string }) => item._id === a._id)).toBeTruthy();
+    expect(list.some((item: { _id: string }) => item._id === b._id)).toBeFalsy();
 
     const paged = await request.get(`${API_BASE_URL}/jnote/read`, {
       params: { page: "1", pageSize: "1" }

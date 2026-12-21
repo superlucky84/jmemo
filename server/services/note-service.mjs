@@ -1,7 +1,10 @@
 import { isValidObjectId } from "mongoose";
 import { createApiError } from "../errors.mjs";
 import {
+  buildNoteSnippet,
+  compareNotesWithOptions,
   escapeRegExp,
+  normalizeSortKey,
   parseSearchTokens,
   serializeNote,
   toTagArray
@@ -88,14 +91,52 @@ function normalizeFavorite(value) {
 function normalizeSearchFilter(searchString) {
   const tokens = parseSearchTokens(searchString);
   if (tokens.length === 0) {
-    return {};
+    return { filter: {}, tokens };
   }
 
-  const titlePattern = new RegExp(tokens.map(escapeRegExp).join("|"), "i");
-
   return {
-    $or: [{ title: titlePattern }, { category: { $in: tokens } }]
+    tokens,
+    filter: {
+      $and: tokens.map((token) => {
+        const pattern = new RegExp(escapeRegExp(token), "i");
+        return {
+          $or: [{ title: pattern }, { category: pattern }, { note: pattern }]
+        };
+      })
+    }
   };
+}
+
+function resolveSortKey(rawSort) {
+  const sortKey = normalizeSortKey(rawSort);
+  if (!sortKey) {
+    throw createApiError("VALIDATION_ERROR", {
+      message: "sort must be one of moddate, regdate, title",
+      details: { field: "sort" }
+    });
+  }
+  return sortKey;
+}
+
+function toMongoSort(sortKey) {
+  if (sortKey === "title") {
+    return { favorite: -1, title: 1, _id: -1 };
+  }
+  if (sortKey === "regdate") {
+    return { favorite: -1, regdate: -1, _id: -1 };
+  }
+  return { favorite: -1, moddate: -1, _id: -1 };
+}
+
+function serializeWithSnippet(doc, tokens) {
+  const serialized = serializeNote(doc);
+  if (tokens.length > 0) {
+    const snippet = buildNoteSnippet(doc.note, tokens);
+    if (snippet) {
+      serialized.snippet = snippet;
+    }
+  }
+  return serialized;
 }
 
 export function createNoteService(options = {}) {
@@ -122,19 +163,46 @@ export function createNoteService(options = {}) {
       return serializeNote(note);
     },
 
-    async listNotes(query) {
+    async listNotes(query = {}) {
       const pagination = parsePaginationOptions(query);
-      const filter = normalizeSearchFilter(query.searchString);
-      const sort = { favorite: -1, moddate: -1, _id: -1 };
+      const sortKey = resolveSortKey(query.sort);
+      const { filter, tokens } = normalizeSearchFilter(query.searchString);
+
+      if (tokens.length > 0) {
+        const matched = await JmemoModel.find(filter).lean();
+        const ranked = matched
+          .sort((a, b) => compareNotesWithOptions(a, b, { tokens, sortKey }))
+          .map((doc) => serializeWithSnippet(doc, tokens));
+
+        if (!pagination) {
+          return ranked;
+        }
+
+        const skip = (pagination.page - 1) * pagination.pageSize;
+        const paged = ranked.slice(skip, skip + pagination.pageSize);
+        return {
+          items: paged,
+          page: pagination.page,
+          pageSize: pagination.pageSize,
+          total: ranked.length,
+          hasNext: pagination.page * pagination.pageSize < ranked.length
+        };
+      }
+
+      const sort = toMongoSort(sortKey);
+      const applyCollation = (cursor) =>
+        sortKey === "title" && typeof cursor.collation === "function"
+          ? cursor.collation({ locale: "en", strength: 2 })
+          : cursor;
 
       if (!pagination) {
-        const items = await JmemoModel.find(filter).sort(sort).lean();
+        const items = await applyCollation(JmemoModel.find(filter).sort(sort)).lean();
         return items.map(serializeNote);
       }
 
       const skip = (pagination.page - 1) * pagination.pageSize;
       const [items, total] = await Promise.all([
-        JmemoModel.find(filter).sort(sort).skip(skip).limit(pagination.pageSize).lean(),
+        applyCollation(JmemoModel.find(filter).sort(sort)).skip(skip).limit(pagination.pageSize).lean(),
         JmemoModel.countDocuments(filter)
       ]);
 
@@ -152,7 +220,7 @@ export function createNoteService(options = {}) {
 
       const note = await JmemoModel.findOne(
         { _id: id },
-        { title: 1, note: 1, category: 1 }
+        { title: 1, note: 1, category: 1, favorite: 1, regdate: 1, moddate: 1 }
       ).lean();
 
       if (!note) {

@@ -1,13 +1,34 @@
 import { mount, mountCallback, ref } from "lithent";
 import { state } from "lithent/helper";
 import { NotesApiError, notesApi, type NotesApi } from "../features/notes/api/notes-api";
-import type { NoteDetail, NoteSummary } from "../features/notes/types";
+import { formatShortDate } from "../features/notes/date-format";
+import {
+  clearNoteDraft,
+  isDraftDifferent,
+  loadNoteDraft,
+  saveNoteDraft,
+  type NoteDraft
+} from "../features/notes/draft-storage";
+import {
+  extractTagCounts,
+  filterNotesForQuickSwitcher,
+  highlightMatchesHtml
+} from "../features/notes/search-utils";
+import type { NoteDetail, NoteSortKey, NoteSummary } from "../features/notes/types";
 import { MonacoVimEditor } from "../features/editor/monaco-vim-editor";
 import { resolveExCommand } from "../features/editor/ex-command-dispatcher";
 import { findPreviewBlock } from "../features/preview/line-map";
 import { renderMarkdownToHtml } from "../features/preview/markdown-render";
+import { toggleMarkdownTaskLine } from "../features/preview/task-checkbox";
+import {
+  detectMobileViewport,
+  detectPreferredEditorMode,
+  subscribeMobileViewport,
+  type EditorMode
+} from "../shared/viewport";
 
 type ViewMode = "list" | "view" | "write";
+type MobileWriteTab = "edit" | "preview";
 
 function toTagString(tags: string[]) {
   return tags.join(", ");
@@ -27,6 +48,85 @@ function toDisplayError(error: unknown) {
   }
 
   return String(error);
+}
+
+function readNoteIdFromUrl(): string | null {
+  if (typeof window === "undefined") {
+    return null;
+  }
+
+  try {
+    const params = new URLSearchParams(window.location.search);
+    const id = params.get("id")?.trim();
+    return id || null;
+  } catch {
+    return null;
+  }
+}
+
+function syncNoteIdToUrl(id: string | null, options: { push?: boolean } = {}) {
+  if (typeof window === "undefined") {
+    return;
+  }
+
+  const historyMethod = options.push ? "pushState" : "replaceState";
+  if (typeof window.history?.[historyMethod] !== "function") {
+    return;
+  }
+
+  try {
+    const url = new URL(window.location.href);
+    if (url.pathname.startsWith("/pw")) {
+      return;
+    }
+
+    if (id) {
+      url.searchParams.set("id", id);
+    } else {
+      url.searchParams.delete("id");
+    }
+
+    const nextRelative = `${url.pathname}${url.search}${url.hash}`;
+    const currentRelative = `${window.location.pathname}${window.location.search}${window.location.hash}`;
+    if (nextRelative !== currentRelative) {
+      window.history[historyMethod]({ noteId: id }, "", nextRelative);
+    }
+  } catch {
+    // ignore URL sync errors in restricted environments
+  }
+}
+
+async function copyCodeText(text: string): Promise<boolean> {
+  if (typeof navigator !== "undefined" && navigator.clipboard?.writeText) {
+    try {
+      await navigator.clipboard.writeText(text);
+      return true;
+    } catch {
+      // Fallback below
+    }
+  }
+
+  if (typeof document === "undefined") {
+    return false;
+  }
+
+  const textarea = document.createElement("textarea");
+  textarea.value = text;
+  textarea.style.position = "fixed";
+  textarea.style.opacity = "0";
+  document.body.appendChild(textarea);
+  textarea.select();
+
+  let copied = false;
+  try {
+    copied = document.execCommand("copy");
+  } catch {
+    copied = false;
+  } finally {
+    document.body.removeChild(textarea);
+  }
+
+  return copied;
 }
 
 function isTextInputTarget(target: EventTarget | null) {
@@ -51,6 +151,9 @@ export const NotesApp = mount<{ api?: NotesApi; onNavigate?: (path: string) => v
   const api = props.api ?? notesApi;
 
   const mode = state<ViewMode>("list", renew);
+  const isMobile = state(detectMobileViewport(), renew);
+  const mobileWriteTab = state<MobileWriteTab>("edit", renew);
+  const editorMode = state<EditorMode>(detectPreferredEditorMode(), renew);
   const listLoading = state(false, renew);
   const detailLoading = state(false, renew);
   const saving = state(false, renew);
@@ -58,6 +161,12 @@ export const NotesApp = mount<{ api?: NotesApi; onNavigate?: (path: string) => v
   const errorMessage = state("", renew);
   const statusMessage = state("", renew);
   const searchText = state("", renew);
+  const sortKey = state<NoteSortKey>("moddate", renew);
+  const favoriteOnly = state(false, renew);
+  const selectedTag = state("", renew);
+  const quickOpen = state(false, renew);
+  const quickQuery = state("", renew);
+  const quickIndex = state(0, renew);
   const authLoading = state(true, renew);
   const authEnabled = state(true, renew);
   const authenticated = state(false, renew);
@@ -65,18 +174,21 @@ export const NotesApp = mount<{ api?: NotesApi; onNavigate?: (path: string) => v
   const authPassword = state("", renew);
 
   const notes = state<NoteSummary[]>([], renew);
+  const allNotesCatalog = state<NoteSummary[]>([], renew);
   const selected = state<NoteDetail | null>(null, renew);
   const editingId = state<string | null>(null, renew);
 
   const formTitle = state("", renew);
   const formTags = state("", renew);
   const formNote = state("", renew);
+  const pendingDraft = state<NoteDraft | null>(null, renew);
   const dirty = state(false, renew);
   const editorCursorLine = state(1, renew);
   const editorFocusSignal = state(0, renew);
 
   const previewContainerRef = ref<HTMLElement | null>(null);
   const commandInputRef = ref<HTMLInputElement | null>(null);
+  const quickInputRef = ref<HTMLInputElement | null>(null);
   const previewCooldownUntil = state(0, renew);
   const previewFollowBottom = state(false, renew);
   const commandInput = state("", renew);
@@ -86,8 +198,14 @@ export const NotesApp = mount<{ api?: NotesApi; onNavigate?: (path: string) => v
   let lastSyncedLine = 0;
   let lastSyncedBlockStart = -1;
   let syncFrameId = 0;
+  let searchDebounceTimer: number | null = null;
+  let draftSaveTimer: number | null = null;
+  let listRequestSeq = 0;
+  let checkboxSaving = false;
   let programmaticScrollLock = false;
   const PREVIEW_BOTTOM_THRESHOLD = 3;
+  const SEARCH_DEBOUNCE_MS = 250;
+  const DRAFT_SAVE_DEBOUNCE_MS = 500;
 
   const clearStatus = () => {
     errorMessage.v = "";
@@ -189,10 +307,73 @@ export const NotesApp = mount<{ api?: NotesApi; onNavigate?: (path: string) => v
     focusEditorWithRetry();
   };
 
+  const clearDraftSaveTimer = () => {
+    if (draftSaveTimer !== null && typeof window !== "undefined") {
+      window.clearTimeout(draftSaveTimer);
+      draftSaveTimer = null;
+    }
+  };
+
+  const scheduleDraftSave = () => {
+    clearDraftSaveTimer();
+    const targetId = editingId.v;
+    const snapshot = {
+      title: formTitle.v,
+      tags: formTags.v,
+      note: formNote.v
+    };
+
+    if (typeof window === "undefined") {
+      saveNoteDraft(targetId, snapshot);
+      return;
+    }
+
+    draftSaveTimer = window.setTimeout(() => {
+      draftSaveTimer = null;
+      saveNoteDraft(targetId, snapshot);
+    }, DRAFT_SAVE_DEBOUNCE_MS);
+  };
+
+  const checkPendingDraft = (
+    targetId: string | null,
+    baseline: { title: string; tags: string; note: string }
+  ) => {
+    const existing = loadNoteDraft(targetId);
+    if (existing && isDraftDifferent(existing, baseline)) {
+      pendingDraft.v = existing;
+    } else {
+      pendingDraft.v = null;
+    }
+  };
+
+  const restorePendingDraft = () => {
+    const draft = pendingDraft.v;
+    if (!draft) {
+      return;
+    }
+
+    formTitle.v = draft.title;
+    formTags.v = draft.tags;
+    formNote.v = draft.note;
+    pendingDraft.v = null;
+    dirty.v = true;
+    statusMessage.v = "임시저장된 초안을 복구했습니다.";
+  };
+
+  const discardPendingDraft = () => {
+    clearDraftSaveTimer();
+    clearNoteDraft(editingId.v);
+    pendingDraft.v = null;
+  };
+
   const markDirty = () => {
     if (!dirty.v) {
       dirty.v = true;
     }
+    if (pendingDraft.v) {
+      pendingDraft.v = null;
+    }
+    scheduleDraftSave();
   };
 
   const pauseAutoSyncTemporarily = (milliseconds = 300) => {
@@ -232,7 +413,7 @@ export const NotesApp = mount<{ api?: NotesApi; onNavigate?: (path: string) => v
 
     programmaticScrollLock = true;
     lastSyncedBlockStart = Number(lastNode.dataset.lineStart ?? "-1");
-    lastNode.scrollIntoView({
+    lastNode.scrollIntoView?.({
       block: "end",
       behavior: "auto"
     });
@@ -276,7 +457,7 @@ export const NotesApp = mount<{ api?: NotesApi; onNavigate?: (path: string) => v
 
     lastSyncedBlockStart = finalTargetStart;
     programmaticScrollLock = true;
-    finalTarget.scrollIntoView({
+    finalTarget.scrollIntoView?.({
       block: "center",
       behavior: "auto"
     });
@@ -331,19 +512,91 @@ export const NotesApp = mount<{ api?: NotesApi; onNavigate?: (path: string) => v
   };
 
   const loadList = async () => {
+    const requestSeq = ++listRequestSeq;
+    const isUnfiltered = searchText.v.trim() === "";
     listLoading.v = true;
     clearStatus();
 
     try {
-      const items = await api.listNotes({
-        searchString: searchText.v
-      });
+      const query =
+        sortKey.v === "moddate"
+          ? { searchString: searchText.v }
+          : { searchString: searchText.v, sort: sortKey.v };
+      const items = await api.listNotes(query);
+      if (requestSeq !== listRequestSeq) {
+        return;
+      }
       notes.v = items;
+      if (isUnfiltered) {
+        allNotesCatalog.v = items;
+      }
     } catch (error) {
+      if (requestSeq !== listRequestSeq) {
+        return;
+      }
       setFailure(error);
     } finally {
-      listLoading.v = false;
+      if (requestSeq === listRequestSeq) {
+        listLoading.v = false;
+      }
     }
+  };
+
+  const clearSearchDebounce = () => {
+    if (searchDebounceTimer !== null && typeof window !== "undefined") {
+      window.clearTimeout(searchDebounceTimer);
+      searchDebounceTimer = null;
+    }
+  };
+
+  const scheduleDebouncedSearch = () => {
+    clearSearchDebounce();
+    if (typeof window === "undefined") {
+      void loadList();
+      return;
+    }
+
+    searchDebounceTimer = window.setTimeout(() => {
+      searchDebounceTimer = null;
+      void loadList();
+    }, SEARCH_DEBOUNCE_MS);
+  };
+
+  const openQuickSwitcher = () => {
+    quickOpen.v = true;
+    quickQuery.v = "";
+    quickIndex.v = 0;
+    if (searchText.v.trim() !== "" && allNotesCatalog.v.length === 0) {
+      void api.listNotes({ searchString: "" }).then((items) => {
+        allNotesCatalog.v = items;
+      }).catch(() => {
+        // fallback to current notes list
+      });
+    }
+    requestAnimationFrame(() => {
+      quickInputRef.value?.focus();
+    });
+  };
+
+  const closeQuickSwitcher = () => {
+    quickOpen.v = false;
+    quickQuery.v = "";
+    quickIndex.v = 0;
+  };
+
+  const selectQuickSwitcherNote = (noteId: string) => {
+    if (mode.v === "write" && dirty.v) {
+      if (!window.confirm("Unsaved changes will be lost. Continue?")) {
+        return;
+      }
+      clearDraftSaveTimer();
+      clearNoteDraft(editingId.v);
+      pendingDraft.v = null;
+      dirty.v = false;
+    }
+
+    closeQuickSwitcher();
+    void openNote(noteId);
   };
 
   const loadAuthStatus = async () => {
@@ -409,15 +662,21 @@ export const NotesApp = mount<{ api?: NotesApi; onNavigate?: (path: string) => v
     }
   };
 
-  const openNote = async (id: string) => {
+  const openNote = async (id: string, options: { pushHistory?: boolean } = {}) => {
+    const pushHistory = options.pushHistory ?? true;
     mode.v = "view";
     previewFollowBottom.v = false;
     detailLoading.v = true;
     clearStatus();
 
     try {
-      selected.v = await api.getNote(id);
+      const detail = await api.getNote(id);
+      selected.v = detail;
+      syncNoteIdToUrl(detail._id, { push: pushHistory });
     } catch (error) {
+      selected.v = null;
+      mode.v = "list";
+      syncNoteIdToUrl(null);
       setFailure(error);
     } finally {
       detailLoading.v = false;
@@ -426,12 +685,15 @@ export const NotesApp = mount<{ api?: NotesApi; onNavigate?: (path: string) => v
 
   const startCreate = ({ focusEditor = true }: { focusEditor?: boolean } = {}) => {
     mode.v = "write";
+    mobileWriteTab.v = "edit";
     previewFollowBottom.v = false;
     editingId.v = null;
     selected.v = null;
     setFormFromDetail(null);
     dirty.v = false;
     clearStatus();
+    syncNoteIdToUrl(null);
+    checkPendingDraft(null, { title: "", tags: "", note: "" });
 
     if (focusEditor) {
       requestEditorFocus();
@@ -444,11 +706,17 @@ export const NotesApp = mount<{ api?: NotesApi; onNavigate?: (path: string) => v
     }
 
     mode.v = "write";
+    mobileWriteTab.v = "edit";
     previewFollowBottom.v = false;
     editingId.v = selected.v._id;
     setFormFromDetail(selected.v);
     dirty.v = false;
     clearStatus();
+    checkPendingDraft(selected.v._id, {
+      title: selected.v.title,
+      tags: toTagString(selected.v.category),
+      note: selected.v.note
+    });
 
     if (focusEditor) {
       requestEditorFocus();
@@ -460,6 +728,9 @@ export const NotesApp = mount<{ api?: NotesApi; onNavigate?: (path: string) => v
       return;
     }
 
+    clearDraftSaveTimer();
+    clearNoteDraft(editingId.v);
+    pendingDraft.v = null;
     dirty.v = false;
     previewFollowBottom.v = false;
     clearStatus();
@@ -467,11 +738,13 @@ export const NotesApp = mount<{ api?: NotesApi; onNavigate?: (path: string) => v
     if (selected.v) {
       mode.v = "view";
       setFormFromDetail(selected.v);
+      syncNoteIdToUrl(selected.v._id);
       return;
     }
 
     mode.v = "list";
     setFormFromDetail(null);
+    syncNoteIdToUrl(null);
   };
 
   const saveNote = async ({ closeAfterSave = false }: { closeAfterSave?: boolean } = {}): Promise<boolean> => {
@@ -496,6 +769,7 @@ export const NotesApp = mount<{ api?: NotesApi; onNavigate?: (path: string) => v
         category: parseTagString(formTags.v)
       };
 
+      const previousDraftId = editingId.v;
       let saved: NoteSummary;
 
       if (editingId.v) {
@@ -507,14 +781,22 @@ export const NotesApp = mount<{ api?: NotesApi; onNavigate?: (path: string) => v
         saved = await api.createNote(payload);
       }
 
+      clearDraftSaveTimer();
+      clearNoteDraft(previousDraftId);
+      clearNoteDraft(saved._id);
+      pendingDraft.v = null;
       dirty.v = false;
       editingId.v = saved._id;
       selected.v = {
         _id: saved._id,
         title,
         note: formNote.v,
-        category: parseTagString(formTags.v)
+        category: parseTagString(formTags.v),
+        favorite: saved.favorite,
+        regdate: saved.regdate,
+        moddate: saved.moddate ?? new Date().toISOString()
       };
+      syncNoteIdToUrl(saved._id);
       await loadList();
 
       if (closeAfterSave) {
@@ -530,6 +812,95 @@ export const NotesApp = mount<{ api?: NotesApi; onNavigate?: (path: string) => v
       return false;
     } finally {
       saving.v = false;
+    }
+  };
+
+  const handleViewerClick = async (event: MouseEvent) => {
+    const target = event.target;
+    if (!(target instanceof HTMLElement)) {
+      return;
+    }
+
+    const copyButton = target.closest("[data-code-copy]") as HTMLButtonElement | null;
+    if (copyButton) {
+      const wrap = copyButton.closest(".code-block-wrap");
+      const rawCodeText = wrap?.querySelector("pre code")?.textContent ?? "";
+      const codeText = rawCodeText.replace(/\n$/, "");
+      const copied = await copyCodeText(codeText);
+      if (copied) {
+        copyButton.textContent = "Copied";
+        statusMessage.v = "코드가 클립보드에 복사되었습니다.";
+        window.setTimeout(() => {
+          copyButton.textContent = "Copy";
+        }, 1500);
+      } else {
+        errorMessage.v = "코드 복사에 실패했습니다.";
+      }
+      return;
+    }
+
+    if (target instanceof HTMLInputElement && target.matches("input.task-checkbox[data-task-line]")) {
+      const current = selected.v;
+      if (!current) {
+        return;
+      }
+
+      if (checkboxSaving) {
+        target.checked = !target.checked;
+        return;
+      }
+
+      if (!requireWriteAccess("체크박스를 변경하려면 먼저 로그인하세요.")) {
+        target.checked = !target.checked;
+        return;
+      }
+
+      const lineNumber = Number(target.dataset.taskLine ?? "0");
+      const toggled = toggleMarkdownTaskLine(current.note, lineNumber);
+      if (!toggled.changed) {
+        target.checked = !target.checked;
+        return;
+      }
+
+      const noteId = current._id;
+      const previousNote = current.note;
+      checkboxSaving = true;
+      selected.v = {
+        ...current,
+        note: toggled.nextMarkdown
+      };
+      clearStatus();
+
+      try {
+        const updated = await api.updateNote({
+          id: noteId,
+          title: current.title,
+          note: toggled.nextMarkdown,
+          category: current.category
+        });
+        if (selected.v?._id === noteId) {
+          selected.v = {
+            ...selected.v,
+            note: toggled.nextMarkdown,
+            moddate: updated.moddate ?? new Date().toISOString()
+          };
+        }
+        await loadList();
+        statusMessage.v = "체크리스트가 저장되었습니다.";
+      } catch (error) {
+        if (selected.v?._id === noteId) {
+          selected.v = {
+            ...selected.v,
+            note: previousNote
+          };
+          target.checked = !toggled.checked;
+        }
+        handleApiFailure(error, {
+          authMessage: "Session expired. Please login again."
+        });
+      } finally {
+        checkboxSaving = false;
+      }
     }
   };
 
@@ -550,11 +921,14 @@ export const NotesApp = mount<{ api?: NotesApi; onNavigate?: (path: string) => v
     clearStatus();
 
     try {
-      await api.deleteNote(selected.v._id);
+      const deletedId = selected.v._id;
+      await api.deleteNote(deletedId);
+      clearNoteDraft(deletedId);
       selected.v = null;
       editingId.v = null;
       mode.v = "list";
       setFormFromDetail(null);
+      syncNoteIdToUrl(null);
       await loadList();
       statusMessage.v = "Deleted.";
     } catch (error) {
@@ -588,12 +962,21 @@ export const NotesApp = mount<{ api?: NotesApi; onNavigate?: (path: string) => v
   };
 
   const runSearch = async () => {
+    clearSearchDebounce();
+    await loadList();
+  };
+
+  const clearSearchInput = async () => {
+    clearSearchDebounce();
+    searchText.v = "";
     await loadList();
   };
 
   const handleSearchKey = async (event: KeyboardEvent) => {
     if (event.key === "Enter") {
       await runSearch();
+    } else if (event.key === "Escape" && searchText.v) {
+      await clearSearchInput();
     }
   };
 
@@ -606,6 +989,7 @@ export const NotesApp = mount<{ api?: NotesApi; onNavigate?: (path: string) => v
 
     if (mode.v === "view") {
       mode.v = "list";
+      syncNoteIdToUrl(null);
       return true;
     }
 
@@ -679,7 +1063,21 @@ export const NotesApp = mount<{ api?: NotesApi; onNavigate?: (path: string) => v
     void loadList();
     void loadAuthStatus();
 
+    const initialNoteId = readNoteIdFromUrl();
+    if (initialNoteId) {
+      void openNote(initialNoteId, { pushHistory: false });
+    }
+
     const beforeUnloadHandler = (event: BeforeUnloadEvent) => {
+      if (draftSaveTimer !== null) {
+        clearDraftSaveTimer();
+        saveNoteDraft(editingId.v, {
+          title: formTitle.v,
+          tags: formTags.v,
+          note: formNote.v
+        });
+      }
+
       if (!dirty.v) {
         return;
       }
@@ -688,12 +1086,48 @@ export const NotesApp = mount<{ api?: NotesApi; onNavigate?: (path: string) => v
       event.returnValue = "";
     };
 
+    const popStateHandler = () => {
+      if (mode.v === "write" && dirty.v) {
+        if (!window.confirm("Unsaved changes will be lost. Continue?")) {
+          syncNoteIdToUrl(editingId.v, { push: true });
+          return;
+        }
+        clearDraftSaveTimer();
+        clearNoteDraft(editingId.v);
+        pendingDraft.v = null;
+        dirty.v = false;
+      }
+
+      const nextNoteId = readNoteIdFromUrl();
+      if (nextNoteId) {
+        void openNote(nextNoteId, { pushHistory: false });
+      } else {
+        mode.v = "list";
+      }
+    };
+
     const commandShortcutHandler = (event: KeyboardEvent) => {
+      if ((event.metaKey || event.ctrlKey) && event.key.toLowerCase() === "k") {
+        event.preventDefault();
+        if (quickOpen.v) {
+          closeQuickSwitcher();
+        } else {
+          openQuickSwitcher();
+        }
+        return;
+      }
+
+      if (event.key === "Escape" && quickOpen.v) {
+        event.preventDefault();
+        closeQuickSwitcher();
+        return;
+      }
+
       if (event.key !== ":" || event.metaKey || event.ctrlKey || event.altKey) {
         return;
       }
 
-      if (isTextInputTarget(event.target)) {
+      if (quickOpen.v || isTextInputTarget(event.target)) {
         return;
       }
 
@@ -702,14 +1136,22 @@ export const NotesApp = mount<{ api?: NotesApi; onNavigate?: (path: string) => v
     };
 
     window.addEventListener("beforeunload", beforeUnloadHandler);
+    window.addEventListener("popstate", popStateHandler);
     window.addEventListener("keydown", commandShortcutHandler);
+    const unsubscribeViewport = subscribeMobileViewport((nextIsMobile) => {
+      isMobile.v = nextIsMobile;
+    });
 
     return () => {
+      clearSearchDebounce();
+      clearDraftSaveTimer();
       if (syncFrameId) {
         cancelAnimationFrame(syncFrameId);
         syncFrameId = 0;
       }
+      unsubscribeViewport();
       window.removeEventListener("beforeunload", beforeUnloadHandler);
+      window.removeEventListener("popstate", popStateHandler);
       window.removeEventListener("keydown", commandShortcutHandler);
     };
   });
@@ -740,44 +1182,98 @@ export const NotesApp = mount<{ api?: NotesApi; onNavigate?: (path: string) => v
           ? "command-mode mode-view min-w-14 rounded-full bg-emerald-950 text-emerald-200 px-3 py-1 text-xs font-semibold tracking-wider text-center"
           : "command-mode mode-list min-w-14 rounded-full bg-slate-800 text-slate-200 px-3 py-1 text-xs font-semibold tracking-wider text-center";
 
+    const showSidebar = isMobile.v ? mode.v === "list" : mode.v !== "write";
+    const showMain = !isMobile.v || mode.v !== "list";
+    const showEditorPanel = !isMobile.v || mobileWriteTab.v === "edit";
+    const showPreviewPanel = !isMobile.v || mobileWriteTab.v === "preview";
+    const tagCounts = extractTagCounts(notes.v);
+    const visibleNotes = notes.v.filter((item) => {
+      if (favoriteOnly.v && !item.favorite) {
+        return false;
+      }
+      if (selectedTag.v && !item.category.includes(selectedTag.v)) {
+        return false;
+      }
+      return true;
+    });
+    const quickSource = allNotesCatalog.v.length > 0 ? allNotesCatalog.v : notes.v;
+    const quickMatches = quickOpen.v ? filterNotesForQuickSwitcher(quickSource, quickQuery.v) : [];
+    const safeQuickIndex =
+      quickMatches.length > 0 ? Math.min(quickIndex.v, quickMatches.length - 1) : 0;
+    const visibleTagChips = tagCounts.slice(0, 12);
+    const selectedTagMissingFromChips =
+      Boolean(selectedTag.v) && !visibleTagChips.some((item) => item.tag === selectedTag.v);
+
     return (
       <div className="app-shell theme-dark flex h-full min-h-[100dvh] flex-col overflow-hidden">
         <div
-          className={`layout grid h-full flex-1 min-h-0 overflow-hidden ${mode.v === "write" ? "layout-write grid-cols-1" : "grid-cols-[20rem_1fr]"} max-[980px]:grid-cols-1`}
+          className={`layout grid h-full flex-1 min-h-0 overflow-hidden ${mode.v === "write" || isMobile.v ? "layout-write grid-cols-1" : "grid-cols-[20rem_1fr]"} max-[980px]:grid-cols-1`}
         >
-          {mode.v !== "write" ? (
+          {showSidebar ? (
             <aside className="sidebar flex min-h-0 flex-col gap-3 overflow-hidden border-r border-slate-800 bg-slate-950/90 p-4 backdrop-blur max-[980px]:border-r-0 max-[980px]:border-b">
-              <div className="panel-title flex items-start justify-between gap-2">
-                <div>
-                  <h1 className="text-2xl font-semibold tracking-wide text-slate-100">jmemo</h1>
-                  <p className="text-xs text-slate-400">lithent refactor</p>
+              <div className="panel-title flex items-center justify-between gap-2">
+                <h1 className="text-2xl font-semibold tracking-wide text-slate-100">jmemo</h1>
+                <div className="flex items-center gap-1.5">
+                  <button
+                    type="button"
+                    className="quick-switcher-trigger rounded-lg border border-slate-700 bg-slate-900 px-2 py-1 font-mono text-xs text-slate-300 transition cursor-pointer hover:border-blue-500/70 hover:text-blue-200"
+                    title="빠른 검색 (Cmd/Ctrl+K)"
+                    onClick={openQuickSwitcher}
+                  >
+                    ⌘K
+                  </button>
+                  <button
+                    type="button"
+                    className="rounded-lg border border-slate-700 bg-slate-900 px-2.5 py-1 text-xs font-medium text-slate-300 transition cursor-pointer hover:border-blue-500/70 hover:text-blue-200"
+                    title="암호 금고 (/pw)"
+                    onClick={() => {
+                      if (props.onNavigate) {
+                        props.onNavigate("/pw");
+                      } else if (typeof window !== "undefined") {
+                        window.location.href = "/pw";
+                      }
+                    }}
+                  >
+                    /pw
+                  </button>
+                  {!authLoading.v && authEnabled.v && authenticated.v ? (
+                    <button
+                      type="button"
+                      className="header-logout-btn rounded-lg border border-slate-700 bg-slate-900 px-2 py-1 text-xs text-slate-300 transition cursor-pointer hover:border-rose-500/60 hover:text-rose-200"
+                      onClick={logout}
+                      title="로그아웃"
+                    >
+                      Logout
+                    </button>
+                  ) : null}
                 </div>
-                <button
-                  type="button"
-                  className="rounded-lg border border-slate-700 bg-slate-900 px-2.5 py-1 text-xs font-medium text-slate-300 transition cursor-pointer hover:border-blue-500/70 hover:text-blue-200"
-                  title="암호 금고 (/pw)"
-                  onClick={() => {
-                    if (props.onNavigate) {
-                      props.onNavigate("/pw");
-                    } else if (typeof window !== "undefined") {
-                      window.location.href = "/pw";
-                    }
-                  }}
-                >
-                  /pw
-                </button>
               </div>
 
               <div className="toolbar grid grid-cols-[minmax(0,1fr)_auto_auto] gap-2">
-                <input
-                  className={`search-input ${inputClass}`}
-                  placeholder="Search title or tag"
-                  value={searchText.v}
-                  onInput={(event: InputEvent) => {
-                    searchText.v = (event.target as HTMLInputElement).value;
-                  }}
-                  onKeyDown={handleSearchKey}
-                />
+                <div className="relative min-w-0">
+                  <input
+                    className={`search-input w-full ${searchText.v ? "pr-7" : ""} ${inputClass}`}
+                    placeholder="제목·태그·본문 검색 (AND)"
+                    value={searchText.v}
+                    onInput={(event: InputEvent) => {
+                      searchText.v = (event.target as HTMLInputElement).value;
+                      scheduleDebouncedSearch();
+                    }}
+                    onKeyDown={handleSearchKey}
+                  />
+                  {searchText.v ? (
+                    <button
+                      type="button"
+                      className="search-clear-btn absolute right-2 top-1/2 -translate-y-1/2 cursor-pointer border-0 bg-transparent px-1 text-xs text-slate-400 hover:text-slate-100"
+                      aria-label="Clear search"
+                      onClick={() => {
+                        void clearSearchInput();
+                      }}
+                    >
+                      ✕
+                    </button>
+                  ) : null}
+                </div>
                 <button className={buttonClass} onClick={runSearch} disabled={listLoading.v}>
                   Search
                 </button>
@@ -786,50 +1282,109 @@ export const NotesApp = mount<{ api?: NotesApi; onNavigate?: (path: string) => v
                 </button>
               </div>
 
-              <div className="auth-box rounded-xl border border-slate-700 bg-slate-900/70 p-3">
-                {authLoading.v ? <div className={hintClass}>Checking auth...</div> : null}
-                {!authLoading.v && authEnabled.v && !authenticated.v ? (
-                  <form
-                    className="auth-form grid grid-cols-[minmax(0,1fr)_auto] gap-2"
-                    onSubmit={(event: Event) => {
-                      event.preventDefault();
-                      void login();
+              <div className="filter-bar flex flex-col gap-2">
+                <div className="flex items-center justify-between gap-2">
+                  <button
+                    type="button"
+                    className={`favorite-filter-btn rounded-full border px-2.5 py-1 text-xs transition cursor-pointer ${
+                      favoriteOnly.v
+                        ? "border-amber-400 bg-amber-500/20 text-amber-200"
+                        : "border-slate-700 bg-slate-900 text-slate-300 hover:bg-slate-800"
+                    }`}
+                    aria-pressed={favoriteOnly.v}
+                    onClick={() => {
+                      favoriteOnly.v = !favoriteOnly.v;
                     }}
                   >
-                    <input
-                      className={`text-input ${inputClass}`}
-                      type="password"
-                      placeholder="Password"
-                      value={authPassword.v}
-                      onInput={(event: InputEvent) => {
-                        authPassword.v = (event.target as HTMLInputElement).value;
-                      }}
-                    />
-                    <button className={buttonClass} type="submit">
-                      Login
-                    </button>
-                  </form>
-                ) : null}
-                {!authLoading.v && authEnabled.v && authenticated.v ? (
-                  <div className="auth-state flex items-center justify-between gap-2">
-                    <span className={hintClass}>Authenticated</span>
-                    <button className={buttonClass} onClick={logout}>
-                      Logout
-                    </button>
+                    ★ 즐겨찾기
+                  </button>
+                  <select
+                    className="sort-select rounded-lg border border-slate-700 bg-slate-900 px-2 py-1 text-xs text-slate-200 outline-none focus:border-blue-400"
+                    aria-label="Sort notes"
+                    value={sortKey.v}
+                    onChange={(event: Event) => {
+                      sortKey.v = (event.target as HTMLSelectElement).value as NoteSortKey;
+                      void loadList();
+                    }}
+                  >
+                    <option value="moddate">최근 수정순</option>
+                    <option value="regdate">최근 생성순</option>
+                    <option value="title">제목순</option>
+                  </select>
+                </div>
+
+                {visibleTagChips.length > 0 || selectedTagMissingFromChips ? (
+                  <div className="tag-chips flex flex-wrap gap-1">
+                    {selectedTagMissingFromChips ? (
+                      <button
+                        type="button"
+                        className="tag-chip rounded-full border border-blue-400 bg-blue-500/20 px-2 py-0.5 text-[11px] text-blue-200 transition cursor-pointer"
+                        data-tag-chip={selectedTag.v}
+                        aria-pressed={true}
+                        onClick={() => {
+                          selectedTag.v = "";
+                        }}
+                      >
+                        #{selectedTag.v} ✕
+                      </button>
+                    ) : null}
+                    {visibleTagChips.map(({ tag, count }) => (
+                      <button
+                        key={tag}
+                        type="button"
+                        className={`tag-chip rounded-full border px-2 py-0.5 text-[11px] transition cursor-pointer ${
+                          selectedTag.v === tag
+                            ? "border-blue-400 bg-blue-500/20 text-blue-200"
+                            : "border-slate-700 bg-slate-900/90 text-slate-300 hover:bg-slate-800"
+                        }`}
+                        data-tag-chip={tag}
+                        aria-pressed={selectedTag.v === tag}
+                        onClick={() => {
+                          selectedTag.v = selectedTag.v === tag ? "" : tag;
+                        }}
+                      >
+                        #{tag} ({count})
+                      </button>
+                    ))}
                   </div>
-                ) : null}
-                {!authLoading.v && !authEnabled.v ? (
-                  <div className={hintClass}>Auth disabled (set AUTH_PASSWORD to enable).</div>
                 ) : null}
               </div>
 
+              {authLoading.v || (authEnabled.v && !authenticated.v) ? (
+                <div className="auth-box rounded-xl border border-slate-700 bg-slate-900/70 p-2.5">
+                  {authLoading.v ? <div className={hintClass}>Checking auth...</div> : null}
+                  {!authLoading.v && authEnabled.v && !authenticated.v ? (
+                    <form
+                      className="auth-form grid grid-cols-[minmax(0,1fr)_auto] gap-2"
+                      onSubmit={(event: Event) => {
+                        event.preventDefault();
+                        void login();
+                      }}
+                    >
+                      <input
+                        className={`text-input ${inputClass}`}
+                        type="password"
+                        placeholder="Password"
+                        value={authPassword.v}
+                        onInput={(event: InputEvent) => {
+                          authPassword.v = (event.target as HTMLInputElement).value;
+                        }}
+                      />
+                      <button className={buttonClass} type="submit">
+                        Login
+                      </button>
+                    </form>
+                  ) : null}
+                </div>
+              ) : null}
+
               <div className={`list-area flex min-h-0 flex-1 flex-col gap-2 overflow-auto pr-1 ${scrollAreaClass}`}>
                 {listLoading.v ? <div className={hintClass}>Loading...</div> : null}
-                {!listLoading.v && notes.v.length === 0 ? (
+                {!listLoading.v && visibleNotes.length === 0 ? (
                   <div className={hintClass}>No notes found.</div>
                 ) : null}
                 {!listLoading.v &&
-                  notes.v.map((item) => (
+                  visibleNotes.map((item) => (
                     <div
                       className={`list-item !flex !flex-row min-h-16 items-stretch rounded-xl border bg-slate-900 ${
                         selected.v?._id === item._id
@@ -842,8 +1397,21 @@ export const NotesApp = mount<{ api?: NotesApi; onNavigate?: (path: string) => v
                         className="list-main inline-flex flex-1 min-w-0 appearance-none border-0 bg-transparent cursor-pointer flex-col justify-center gap-1 rounded-l-xl px-3 py-2.5 text-left text-slate-100"
                         onClick={() => openNote(item._id)}
                       >
-                        <strong>{item.title || "(untitled)"}</strong>
-                        <span className="tags text-xs text-slate-400">{item.category.join(", ") || "-"}</span>
+                        <strong className="truncate">{item.title || "(untitled)"}</strong>
+                        <div className="flex items-center justify-between gap-2 text-xs text-slate-400">
+                          <span className="tags truncate">{item.category.join(", ") || "-"}</span>
+                          {item.moddate ? (
+                            <span className="list-date flex-none text-[11px] text-slate-500">
+                              {formatShortDate(item.moddate)}
+                            </span>
+                          ) : null}
+                        </div>
+                        {item.snippet ? (
+                          <span
+                            className="list-snippet line-clamp-2 text-xs text-slate-300/90"
+                            innerHTML={highlightMatchesHtml(item.snippet, searchText.v)}
+                          />
+                        ) : null}
                       </button>
                       <button
                         type="button"
@@ -876,11 +1444,47 @@ export const NotesApp = mount<{ api?: NotesApi; onNavigate?: (path: string) => v
             </aside>
           ) : null}
 
-          <main className={`content flex h-full min-h-0 flex-col gap-3 overflow-hidden p-4 ${mode.v === "write" ? "content-write px-[18px]" : ""}`}>
-            <header className="content-header flex items-center justify-between">
-              <div>
-                <strong className="text-slate-100">{mode.v === "write" ? "Write" : "View"}</strong>
-              </div>
+          {showMain ? (
+            <main className={`content flex h-full min-h-0 flex-col gap-3 overflow-hidden p-4 ${mode.v === "write" ? "content-write px-[18px]" : ""}`}>
+              <header className="content-header flex flex-wrap items-center justify-between gap-2">
+                <div className="flex min-w-0 flex-1 items-center gap-2">
+                  {isMobile.v && mode.v === "view" ? (
+                    <button
+                      type="button"
+                      className={`mobile-back-btn ${buttonClass} flex-none px-2.5 py-1.5 text-xs`}
+                      onClick={() => {
+                        mode.v = "list";
+                        syncNoteIdToUrl(null, { push: true });
+                      }}
+                    >
+                      ← 목록
+                    </button>
+                  ) : null}
+                  {mode.v === "view" && selected.v ? (
+                    <div className="viewer-meta flex min-w-0 flex-col gap-1">
+                      <strong className="viewer-title truncate text-base font-semibold text-slate-100">
+                        {selected.v.title || "(untitled)"}
+                      </strong>
+                      <div className="flex flex-wrap items-center gap-1.5 text-xs text-slate-400">
+                        {selected.v.category.map((tag) => (
+                          <span
+                            key={tag}
+                            className="viewer-tag rounded-full border border-slate-700 bg-slate-800/80 px-2 py-0.5 text-[11px] text-slate-300"
+                          >
+                            #{tag}
+                          </span>
+                        ))}
+                        {selected.v.moddate ? (
+                          <span className="viewer-date text-[11px] text-slate-500">
+                            수정 {formatShortDate(selected.v.moddate)}
+                          </span>
+                        ) : null}
+                      </div>
+                    </div>
+                  ) : (
+                    <strong className="truncate text-slate-100">{mode.v === "write" ? "Write" : "View"}</strong>
+                  )}
+                </div>
               <div className="header-actions flex gap-2">
                 {mode.v === "view" ? (
                   <button className={buttonClass} onClick={startEdit} disabled={!selected.v}>
@@ -926,6 +1530,33 @@ export const NotesApp = mount<{ api?: NotesApi; onNavigate?: (path: string) => v
                 Auth disabled. Set AUTH_PASSWORD to protect write operations.
               </div>
             ) : null}
+            {mode.v === "write" && pendingDraft.v ? (
+              <div
+                className={`${bannerBase} draft-banner flex flex-wrap items-center justify-between gap-2 border-blue-700/80 bg-blue-950/50 text-blue-100`}
+                data-draft-banner
+              >
+                <span>
+                  임시저장된 초안이 있습니다
+                  {pendingDraft.v.updatedAt ? ` (${formatShortDate(pendingDraft.v.updatedAt)})` : ""}.
+                </span>
+                <div className="flex items-center gap-1.5">
+                  <button
+                    type="button"
+                    className="draft-restore-btn rounded-md border border-blue-400 bg-blue-500 px-2.5 py-1 text-xs font-medium text-slate-50 cursor-pointer hover:bg-blue-400"
+                    onClick={restorePendingDraft}
+                  >
+                    복구
+                  </button>
+                  <button
+                    type="button"
+                    className="draft-discard-btn rounded-md border border-slate-600 bg-slate-800 px-2.5 py-1 text-xs text-slate-200 cursor-pointer hover:bg-slate-700"
+                    onClick={discardPendingDraft}
+                  >
+                    폐기
+                  </button>
+                </div>
+              </div>
+            ) : null}
             {mode.v === "write" && !authLoading.v && authEnabled.v && !authenticated.v ? (
               <div className="auth-inline rounded-xl border border-slate-700 bg-slate-900/70 p-3">
                 <form
@@ -959,7 +1590,12 @@ export const NotesApp = mount<{ api?: NotesApi; onNavigate?: (path: string) => v
               ) : null}
 
               {mode.v === "view" ? (
-                <section className="viewer">
+                <section
+                  className="viewer"
+                  onClick={(event: MouseEvent) => {
+                    void handleViewerClick(event);
+                  }}
+                >
                   {detailLoading.v ? <div className={hintClass}>Loading note...</div> : null}
                   {!detailLoading.v && selected.v ? (
                     <div className="note-preview" innerHTML={renderMarkdownToHtml(selected.v.note)} />
@@ -968,84 +1604,142 @@ export const NotesApp = mount<{ api?: NotesApi; onNavigate?: (path: string) => v
               ) : null}
 
               {mode.v === "write" ? (
-                <section className="editor-grid grid min-h-0 flex-1 overflow-hidden grid-cols-[minmax(0,1.05fr)_minmax(0,0.95fr)] gap-3 max-[980px]:grid-cols-1">
-                  <div className="editor-panel flex min-h-0 overflow-hidden flex-col rounded-xl border border-slate-700 bg-slate-900/90 p-3.5">
-                    <label className="mb-2.5 flex flex-col gap-1.5 text-sm text-slate-300">
-                      Title
-                      <input
-                        className={`text-input ${inputClass}`}
-                        value={formTitle.v}
-                        onInput={(event: InputEvent) => {
-                          formTitle.v = (event.target as HTMLInputElement).value;
-                          markDirty();
-                        }}
-                      />
-                    </label>
-                    <label className="mb-2.5 flex flex-col gap-1.5 text-sm text-slate-300">
-                      Tags (comma separated)
-                      <input
-                        className={`text-input ${inputClass}`}
-                        value={formTags.v}
-                        onInput={(event: InputEvent) => {
-                          formTags.v = (event.target as HTMLInputElement).value;
-                          markDirty();
-                        }}
-                      />
-                    </label>
-                    <label className="mb-2.5 flex min-h-0 flex-1 flex-col gap-1.5 text-sm text-slate-300">
-                      Note (Monaco + Vim)
-                      <MonacoVimEditor
-                        value={formNote.v}
-                        focusSignal={editorFocusSignal.v}
-                        onChange={(value) => {
-                          formNote.v = value;
-                          markDirty();
-
-                          if (previewFollowBottom.v && Date.now() >= previewCooldownUntil.v) {
-                            schedulePreviewSync(syncPreviewToBottom);
-                          }
-                        }}
-                        onSave={() => {
-                          void saveNote({
-                            closeAfterSave: false
-                          });
-                        }}
-                        onSaveAndClose={async () => {
-                          await saveNote({
-                            closeAfterSave: true
-                          });
-                        }}
-                        onQuit={() => {
-                          const closed = quitCurrentPane();
-                          setCommandStatus(closed ? "Quit pane." : "Quit cancelled.", !closed);
-                        }}
-                        onCursorLineChange={handleEditorCursorLineChange}
-                        onImageUpload={async (file) => {
-                          if (!requireWriteAccess("Login required before uploading images.")) {
-                            throw new Error("Authentication required");
-                          }
-
-                          const result = await api.uploadImage(file);
-                          return result.filepath;
-                        }}
-                        onUploadError={(error) => {
-                          handleApiFailure(error, {
-                            authMessage: "Session expired. Please login and retry image upload."
-                          });
-                        }}
-                      />
-                    </label>
-                  </div>
-                  <div className="preview-panel flex min-h-[280px] min-w-0 flex-col overflow-hidden rounded-xl border border-slate-700 bg-slate-900/90 p-3.5">
-                    <h3 className="mb-2.5 text-base font-semibold text-slate-200">Preview (line {editorCursorLine.v})</h3>
+                <section className="editor-workspace flex min-h-0 flex-1 flex-col gap-2.5 overflow-hidden">
+                  {isMobile.v ? (
                     <div
-                      className={`preview-scroll flex min-h-[180px] flex-1 flex-col gap-1 overflow-auto ${scrollAreaClass}`}
-                      ref={previewContainerRef}
-                      onWheel={handlePreviewUserScroll}
-                      onScroll={handlePreviewUserScroll}
+                      className="mobile-write-tabs grid grid-cols-2 gap-1 rounded-xl border border-slate-700 bg-slate-900/90 p-1"
+                      data-mobile-write-tabs
                     >
-                      <div className="preview-block">
-                        <div className={previewNoteClass} innerHTML={renderMarkdownToHtml(formNote.v || " ")} />
+                      <button
+                        type="button"
+                        className={`rounded-lg py-1.5 text-sm font-medium transition cursor-pointer ${
+                          mobileWriteTab.v === "edit"
+                            ? "bg-blue-500 text-slate-50"
+                            : "text-slate-300 hover:bg-slate-800"
+                        }`}
+                        data-mobile-tab="edit"
+                        aria-pressed={mobileWriteTab.v === "edit"}
+                        onClick={() => {
+                          mobileWriteTab.v = "edit";
+                        }}
+                      >
+                        편집
+                      </button>
+                      <button
+                        type="button"
+                        className={`rounded-lg py-1.5 text-sm font-medium transition cursor-pointer ${
+                          mobileWriteTab.v === "preview"
+                            ? "bg-blue-500 text-slate-50"
+                            : "text-slate-300 hover:bg-slate-800"
+                        }`}
+                        data-mobile-tab="preview"
+                        aria-pressed={mobileWriteTab.v === "preview"}
+                        onClick={() => {
+                          mobileWriteTab.v = "preview";
+                        }}
+                      >
+                        미리보기
+                      </button>
+                    </div>
+                  ) : null}
+
+                  <div className="editor-grid grid min-h-0 flex-1 overflow-hidden grid-cols-[minmax(0,1.05fr)_minmax(0,0.95fr)] gap-3 max-[980px]:grid-cols-1">
+                    <div
+                      className={`editor-panel flex min-h-0 overflow-hidden flex-col rounded-xl border border-slate-700 bg-slate-900/90 p-3.5 ${
+                        showEditorPanel ? "" : "hidden"
+                      }`}
+                    >
+                      <label className="mb-2.5 flex flex-col gap-1.5 text-sm text-slate-300">
+                        Title
+                        <input
+                          className={`text-input ${inputClass}`}
+                          value={formTitle.v}
+                          onInput={(event: InputEvent) => {
+                            formTitle.v = (event.target as HTMLInputElement).value;
+                            markDirty();
+                          }}
+                        />
+                      </label>
+                      <label className="mb-2.5 flex flex-col gap-1.5 text-sm text-slate-300">
+                        Tags (comma separated)
+                        <input
+                          className={`text-input ${inputClass}`}
+                          value={formTags.v}
+                          onInput={(event: InputEvent) => {
+                            formTags.v = (event.target as HTMLInputElement).value;
+                            markDirty();
+                          }}
+                        />
+                      </label>
+                      <div className="mb-1 flex min-h-0 flex-1 flex-col gap-1.5 text-sm text-slate-300">
+                        <span>Note ({editorMode.v === "vim" ? "Monaco + Vim" : "일반 편집"})</span>
+                        <MonacoVimEditor
+                          value={formNote.v}
+                          editorMode={editorMode.v}
+                          onEditorModeChange={(nextMode) => {
+                            editorMode.v = nextMode;
+                          }}
+                          focusSignal={editorFocusSignal.v}
+                          onChange={(value) => {
+                            formNote.v = value;
+                            markDirty();
+
+                            if (previewFollowBottom.v && Date.now() >= previewCooldownUntil.v) {
+                              schedulePreviewSync(syncPreviewToBottom);
+                            }
+                          }}
+                          onSave={() => {
+                            void saveNote({
+                              closeAfterSave: false
+                            });
+                          }}
+                          onSaveAndClose={async () => {
+                            await saveNote({
+                              closeAfterSave: true
+                            });
+                          }}
+                          onQuit={() => {
+                            const closed = quitCurrentPane();
+                            setCommandStatus(closed ? "Quit pane." : "Quit cancelled.", !closed);
+                          }}
+                          onCursorLineChange={handleEditorCursorLineChange}
+                          onImageUpload={async (file) => {
+                            if (!requireWriteAccess("Login required before uploading images.")) {
+                              throw new Error("Authentication required");
+                            }
+
+                            const result = await api.uploadImage(file);
+                            return result.filepath;
+                          }}
+                          onUploadError={(error) => {
+                            handleApiFailure(error, {
+                              authMessage: "Session expired. Please login and retry image upload."
+                            });
+                          }}
+                        />
+                      </div>
+                    </div>
+
+                    <div
+                      className={`preview-panel flex min-h-[280px] min-w-0 flex-col overflow-hidden rounded-xl border border-slate-700 bg-slate-900/90 p-3.5 ${
+                        showPreviewPanel ? "" : "hidden"
+                      }`}
+                    >
+                      <h3 className="mb-2.5 text-base font-semibold text-slate-200">Preview (line {editorCursorLine.v})</h3>
+                      <div
+                        className={`preview-scroll flex min-h-[180px] flex-1 flex-col gap-1 overflow-auto ${scrollAreaClass}`}
+                        ref={previewContainerRef}
+                        onWheel={handlePreviewUserScroll}
+                        onScroll={handlePreviewUserScroll}
+                      >
+                        <div className="preview-block">
+                          <div
+                            className={previewNoteClass}
+                            innerHTML={renderMarkdownToHtml(formNote.v || " ", {
+                              interactiveTasks: false
+                            })}
+                          />
+                        </div>
                       </div>
                     </div>
                   </div>
@@ -1053,44 +1747,121 @@ export const NotesApp = mount<{ api?: NotesApi; onNavigate?: (path: string) => v
               ) : null}
             </div>
           </main>
+          ) : null}
         </div>
 
-        <footer className="command-footer sticky bottom-0 z-20 grid grid-cols-[auto_1fr_auto] items-center gap-2.5 border-t border-slate-800 bg-slate-950/95 px-3 py-2 pb-[calc(8px+env(safe-area-inset-bottom))] backdrop-blur max-[980px]:grid-cols-1 max-[980px]:gap-2 max-[980px]:pb-[calc(10px+env(safe-area-inset-bottom))]">
-          <div className={commandModeClass}>{mode.v.toUpperCase()}</div>
-          <form
-            className="command-form flex items-center gap-2"
-            onSubmit={(event: Event) => {
-              event.preventDefault();
-              void runFooterCommand();
+        {!isMobile.v ? (
+          <footer className="command-footer sticky bottom-0 z-20 grid grid-cols-[auto_1fr_auto] items-center gap-2.5 border-t border-slate-800 bg-slate-950/95 px-3 py-2 pb-[calc(8px+env(safe-area-inset-bottom))] backdrop-blur max-[980px]:grid-cols-1 max-[980px]:gap-2 max-[980px]:pb-[calc(10px+env(safe-area-inset-bottom))]">
+            <div className={commandModeClass}>{mode.v.toUpperCase()}</div>
+            <form
+              className="command-form flex items-center gap-2"
+              onSubmit={(event: Event) => {
+                event.preventDefault();
+                void runFooterCommand();
+              }}
+            >
+              <input
+                ref={commandInputRef}
+                className="command-input w-full rounded-lg border border-slate-600 bg-slate-900 px-3 py-2 font-mono text-sm text-slate-100 placeholder:text-slate-500 outline-none transition focus:border-blue-400 focus:ring-2 focus:ring-blue-500/30"
+                value={commandInput.v}
+                placeholder=":e  :q  :w  :wq"
+                onInput={(event: InputEvent) => {
+                  commandInput.v = (event.target as HTMLInputElement).value;
+                }}
+                onKeyDown={(event: KeyboardEvent) => {
+                  if (event.key === "Escape") {
+                    commandInput.v = "";
+                    (event.target as HTMLInputElement).blur();
+                  }
+                }}
+              />
+              <button className={buttonClass} type="submit">
+                Run
+              </button>
+            </form>
+            <div
+              className={`command-feedback text-xs whitespace-nowrap max-[980px]:whitespace-normal ${
+                commandFeedbackError.v ? "error text-rose-300" : "text-slate-400"
+              }`}
+            >
+              {commandFeedback.v}
+            </div>
+          </footer>
+        ) : null}
+
+        {quickOpen.v ? (
+          <div
+            className="quick-switcher-backdrop fixed inset-0 z-50 flex items-start justify-center bg-slate-950/75 p-4 pt-20 backdrop-blur-sm"
+            data-quick-switcher
+            onClick={(event: MouseEvent) => {
+              if (event.target === event.currentTarget) {
+                closeQuickSwitcher();
+              }
             }}
           >
-            <input
-              ref={commandInputRef}
-              className="command-input w-full rounded-lg border border-slate-600 bg-slate-900 px-3 py-2 font-mono text-sm text-slate-100 placeholder:text-slate-500 outline-none transition focus:border-blue-400 focus:ring-2 focus:ring-blue-500/30"
-              value={commandInput.v}
-              placeholder=":e  :q  :w  :wq"
-              onInput={(event: InputEvent) => {
-                commandInput.v = (event.target as HTMLInputElement).value;
-              }}
-              onKeyDown={(event: KeyboardEvent) => {
-                if (event.key === "Escape") {
-                  commandInput.v = "";
-                  (event.target as HTMLInputElement).blur();
-                }
-              }}
-            />
-            <button className={buttonClass} type="submit">
-              Run
-            </button>
-          </form>
-          <div
-            className={`command-feedback text-xs whitespace-nowrap max-[980px]:whitespace-normal ${
-              commandFeedbackError.v ? "error text-rose-300" : "text-slate-400"
-            }`}
-          >
-            {commandFeedback.v}
+            <div className="quick-switcher-dialog w-full max-w-lg overflow-hidden rounded-2xl border border-slate-700 bg-slate-900 shadow-2xl">
+              <div className="border-b border-slate-800 p-3">
+                <input
+                  ref={quickInputRef}
+                  className={`quick-switcher-input w-full ${inputClass}`}
+                  placeholder="빠른 노트 검색 (↑/↓ 이동, Enter 열기, Esc 닫기)"
+                  value={quickQuery.v}
+                  onInput={(event: InputEvent) => {
+                    quickQuery.v = (event.target as HTMLInputElement).value;
+                    quickIndex.v = 0;
+                  }}
+                  onKeyDown={(event: KeyboardEvent) => {
+                    if (event.key === "ArrowDown") {
+                      event.preventDefault();
+                      if (quickMatches.length > 0) {
+                        quickIndex.v = (safeQuickIndex + 1) % quickMatches.length;
+                      }
+                    } else if (event.key === "ArrowUp") {
+                      event.preventDefault();
+                      if (quickMatches.length > 0) {
+                        quickIndex.v = (safeQuickIndex - 1 + quickMatches.length) % quickMatches.length;
+                      }
+                    } else if (event.key === "Enter") {
+                      event.preventDefault();
+                      const chosen = quickMatches[safeQuickIndex];
+                      if (chosen) {
+                        selectQuickSwitcherNote(chosen._id);
+                      }
+                    } else if (event.key === "Escape") {
+                      event.preventDefault();
+                      closeQuickSwitcher();
+                    }
+                  }}
+                />
+              </div>
+              <div className="max-h-72 overflow-auto p-2">
+                {quickMatches.length === 0 ? (
+                  <div className="p-4 text-center text-sm text-slate-400">일치하는 노트가 없습니다.</div>
+                ) : (
+                  quickMatches.map((item, idx) => (
+                    <button
+                      key={item._id}
+                      type="button"
+                      className={`quick-switcher-item flex w-full cursor-pointer items-center justify-between gap-2 rounded-lg border-0 px-3 py-2 text-left text-sm transition ${
+                        idx === safeQuickIndex
+                          ? "bg-blue-500/25 text-blue-100"
+                          : "bg-transparent text-slate-200 hover:bg-slate-800"
+                      }`}
+                      onClick={() => {
+                        selectQuickSwitcherNote(item._id);
+                      }}
+                    >
+                      <span className="truncate font-medium">{item.title || "(untitled)"}</span>
+                      <span className="truncate text-xs text-slate-400">
+                        {item.category.join(", ") || ""}
+                      </span>
+                    </button>
+                  ))
+                )}
+              </div>
+            </div>
           </div>
-        </footer>
+        ) : null}
       </div>
     );
   };

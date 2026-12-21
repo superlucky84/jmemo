@@ -293,6 +293,51 @@ markdownParser.core.ruler.push("attach_line_map_attrs", (state) => {
   }
 });
 
+const TASK_PREFIX_PATTERN = /^\[([ xX])\]\s+/;
+
+markdownParser.core.ruler.push("render_task_list_checkboxes", (state) => {
+  const tokens = state.tokens;
+
+  for (let i = 0; i < tokens.length; i += 1) {
+    if (tokens[i].type !== "list_item_open") {
+      continue;
+    }
+
+    const itemToken = tokens[i];
+    const inlineToken = tokens[i + 2];
+    if (
+      tokens[i + 1]?.type !== "paragraph_open" ||
+      inlineToken?.type !== "inline" ||
+      !inlineToken.children ||
+      inlineToken.children.length === 0
+    ) {
+      continue;
+    }
+
+    const firstChild = inlineToken.children[0];
+    if (firstChild.type !== "text") {
+      continue;
+    }
+
+    const match = firstChild.content.match(TASK_PREFIX_PATTERN);
+    if (!match) {
+      continue;
+    }
+
+    const checked = match[1].toLowerCase() === "x";
+    const range = readTokenLineRange(itemToken) ?? readTokenLineRange(inlineToken);
+    const lineNumber = range?.start ?? 0;
+
+    firstChild.content = firstChild.content.slice(match[0].length);
+
+    const checkboxToken = new state.Token("html_inline", "", 0);
+    const interactive = state.env?.interactiveTasks !== false;
+    checkboxToken.content = `<input type="checkbox" class="task-checkbox" data-task-line="${lineNumber}"${checked ? " checked" : ""}${interactive ? "" : " disabled"} />`;
+    inlineToken.children.unshift(checkboxToken);
+    itemToken.attrJoin("class", "task-list-item");
+  }
+});
+
 const originalLinkOpen = markdownParser.renderer.rules.link_open;
 markdownParser.renderer.rules.link_open = (tokens, idx, options, env, self) => {
   const token = tokens[idx];
@@ -333,26 +378,48 @@ markdownParser.renderer.rules.image = (tokens, idx, options, env, self) => {
   return self.renderToken(tokens, idx, options);
 };
 
+const originalTableOpen = markdownParser.renderer.rules.table_open;
+markdownParser.renderer.rules.table_open = (tokens, idx, options, env, self) => {
+  const rendered = originalTableOpen
+    ? originalTableOpen(tokens, idx, options, env, self)
+    : self.renderToken(tokens, idx, options);
+  return `<div class="table-scroll">${rendered}`;
+};
+
+const originalTableClose = markdownParser.renderer.rules.table_close;
+markdownParser.renderer.rules.table_close = (tokens, idx, options, env, self) => {
+  const rendered = originalTableClose
+    ? originalTableClose(tokens, idx, options, env, self)
+    : self.renderToken(tokens, idx, options);
+  return `${rendered}</div>`;
+};
+
 markdownParser.renderer.rules.fence = (tokens, idx) => {
   const token = tokens[idx];
   const language = normalizeCodeFenceLanguage(token.info ?? "");
   const languageClass = language ? ` class="language-${escapeHtml(language)}"` : "";
   const lineAttrs = tokenLineAttrs(token);
-  return `<pre${lineAttrs}><code${languageClass}>${highlightCode(token.content, language)}</code></pre>`;
+  return `<div class="code-block-wrap"><button type="button" class="code-copy-btn" data-code-copy>Copy</button><pre${lineAttrs}><code${languageClass}>${highlightCode(token.content, language)}</code></pre></div>`;
 };
 
 markdownParser.renderer.rules.code_block = (tokens, idx) => {
   const token = tokens[idx];
   const lineAttrs = tokenLineAttrs(token);
-  return `<pre${lineAttrs}><code>${escapeHtml(token.content)}</code></pre>`;
+  return `<div class="code-block-wrap"><button type="button" class="code-copy-btn" data-code-copy>Copy</button><pre${lineAttrs}><code>${escapeHtml(token.content)}</code></pre></div>`;
 };
 
-export function renderMarkdownToHtml(markdown: string) {
+export type RenderMarkdownOptions = {
+  interactiveTasks?: boolean;
+};
+
+export function renderMarkdownToHtml(markdown: string, options: RenderMarkdownOptions = {}) {
   const input = String(markdown ?? "").replaceAll("\r\n", "\n").replaceAll("\r", "\n");
 
   if (input.trim() === "") {
     return "<p>&nbsp;</p>";
   }
 
-  return markdownParser.render(input).trim();
+  return markdownParser
+    .render(input, { interactiveTasks: options.interactiveTasks !== false })
+    .trim();
 }

@@ -22,6 +22,10 @@
 - [ ] Phase 8. 배포 직전 2차 마이그레이션 + 컷오버
 - [ ] Phase 9. 레거시 UX 패리티(분리 스크롤/커맨드 푸터/Tailwind 스타일)
 - [x] Phase 10. 최소 인증 도입(쓰기/수정 권한 보호)
+- [x] Phase 11. 모바일 UX 및 적응형 에디터(Vim/Preview 토글)
+- [x] Phase 12. 본문 포함 전문 검색(AND) 및 탐색 필터 강화
+- [x] Phase 13. 디자인 폴리싱, 뷰어 편의 기능 및 상태 유지
+- [x] Phase 14. UX/모바일/검색 테스트 강화 및 통합 검증
 
 ## 4. Phase 상세
 
@@ -233,6 +237,157 @@
 - [x] 로그인/로그아웃/세션만료 경로에서 데이터 유실 없이 UX가 일관 동작
 - [x] 기존 핵심 기능 회귀 없이 테스트 통과
 
+## Phase 11 — 모바일 UX 및 적응형 에디터(Vim/Preview 토글): done
+
+Refs: RQ-008, DC-16, DC-17, IC-13, IC-14, M-11
+
+#### 진입 기준
+- [x] `REQUIREMENTS.md`(`RQ-008`), `DESIGN.md`(`DC-16`, `DC-17`, `IC-13`, `IC-14`) 확정 완료
+- [x] 기존 테스트 스위트(`pnpm test`, `pnpm run typecheck`) 전체 통과
+
+#### 구현 체크리스트
+- [x] 반응형 모바일 감지 유틸 도입(`max-width: 979px` / coarse pointer, 리사이즈 리스너 포함)
+- [x] 모바일 List ↔ View 단일 화면 전환 구현(`mode === "list"` 시 목록만, `mode === "view"` 시 뷰어만 + `← 목록` 뒤로가기 버튼)
+- [x] 모바일 Write 모드 `[편집 | 미리보기]` 세그먼트 탭 토글 구현(PC `>= 980px`는 기존 좌우 2단 분할 유지)
+- [x] 모바일 환경에서 하단 Ex 커맨드 푸터 숨김 처리(PC에서는 기존 고정 푸터 유지)
+- [x] `MonacoVimEditor` 적응형 모드 구현: 모바일 기본 `plain`(`<textarea>`, Vim OFF) / PC 기본 `vim`(Monaco+Vim), 양쪽 모두 상단 `[일반 | Vim]` 토글 지원(전환 시 내용 보존)
+- [x] 마크다운 퀵 툴바 구현(`#`, `-`, `- [ ]`, `` ` ``, 코드블록, 링크, 이미지 파일 선택 버튼) + `POST /jnote/upload` 연동
+
+#### 기본 테스트 코드
+- [x] 유닛 테스트: 마크다운 퀵 툴바 텍스트 삽입 유틸 검증
+- [x] UI 테스트: 모바일 뷰포트에서 List ↔ View 단일 화면 전환 및 `← 목록` 복귀 검증
+- [x] UI 테스트: 모바일 Write 모드 `[편집 | 미리보기]` 탭 전환 및 커맨드 푸터 숨김 검증
+- [x] UI 테스트: `[일반 | Vim]` 토글 시 편집 내용 보존 및 파일 선택 이미지 업로드 마크다운 삽입 검증
+- [x] 회귀 테스트: 데스크톱(`>= 980px`) 2단 분할 및 기존 Ex 명령/테스트 통과
+
+#### 완료 기준
+- [x] PC 2단 분할/Monaco+Vim 회귀 없이 모바일 단일 화면 전환, 편집/미리보기 토글, 네이티브 에디터, 이미지 버튼이 모두 동작
+- [x] `pnpm test`, `pnpm run typecheck`, `pnpm run build` 통과
+
+Files:
+- `src/shared/viewport.ts` (added)
+- `src/features/editor/markdown-toolbar.ts` (added)
+- `src/features/editor/monaco-vim-editor.tsx` (modified)
+- `src/app/notes-app.tsx` (modified)
+- `tests/unit/markdown-toolbar.test.ts` (added)
+- `tests/smoke/mobile-editor.behavior.test.tsx` (added)
+- `REQUIREMENTS.md` (modified)
+- `IMPLEMENT.md` (modified)
+
+## Phase 12 — 본문 포함 전문 검색(AND) 및 탐색 필터 강화: done
+
+Refs: RQ-009, DC-18, IC-02, IC-15, M-12
+
+#### 진입 기준
+- [x] Phase 11 완료 및 테스트 통과
+
+#### 구현 체크리스트
+- [x] 서버/메모리 노트 서비스 검색 업그레이드: `title`, `category`, `note`(본문) 대상 대소문자 무시 AND 매칭
+- [x] 검색 가중치 정렬 구현(`favorite` + 제목 매칭 > 태그 매칭 > 본문 매칭) 및 `sort`(`moddate`/`regdate`/`title`) 파라미터 지원
+- [x] 본문 매칭 시 리스트 응답에 발췌 `snippet` 필드 생성 유틸 구현
+- [x] 기존 OR 기반 검색 테스트를 `IC-02` v2 / `IC-15`(AND + 본문 검색) 계약에 맞게 갱신 및 확장
+- [x] 사이드바 검색창 250ms 디바운스 자동 검색 + 초기화(`×`) 버튼 + 정렬 선택 UI 추가
+- [x] 사이드바 상단 `★ 즐겨찾기만 보기` 토글 + 태그 칩 필터 목록 추가
+- [x] 검색 결과 리스트에 본문 매칭 스니펫(키워드 하이라이트 포함) 표시
+- [x] `Cmd/Ctrl + K` 빠른 검색 모달(Quick Switcher: 키보드 `↑/↓/Enter/Esc` 이동) 구현
+
+#### 기본 테스트 코드
+- [x] 유닛 테스트: AND 매칭, 제목>태그>본문 가중치 정렬, 스니펫 발췌 유틸 검증
+- [x] API 테스트: `GET /jnote/read` 본문 검색, 다중 키워드 AND, `sort` 파라미터 검증
+- [x] UI 테스트: 디바운스 자동 검색, 즐겨찾기/태그 칩 필터, 스니펫 표시, `Cmd/Ctrl+K` 모달 탐색 검증
+
+#### 완료 기준
+- [x] 본문 포함 AND 검색과 필터/정렬/빠른 검색 모달이 서버·클라이언트 일관 동작
+- [x] `pnpm test`, `pnpm run typecheck`, `pnpm run build` 통과
+
+Files:
+- `server/utils/note-utils.mjs` (modified)
+- `server/services/note-service.mjs` (modified)
+- `server/services/memory-note-service.mjs` (modified)
+- `server/routes/jnote.mjs` (modified)
+- `src/features/notes/types.ts` (modified)
+- `src/features/notes/api/notes-api.ts` (modified)
+- `src/features/notes/search-utils.ts` (added)
+- `src/app/notes-app.tsx` (modified)
+- `tests/unit/memory-note-service.test.mjs` (modified)
+- `tests/unit/search-ranking.test.mjs` (added)
+- `tests/smoke/search-discovery.behavior.test.tsx` (added)
+- `tests/integration/api-client-server.integration.test.mjs` (modified)
+- `tests/e2e/api-integration.spec.ts` (modified)
+- `REQUIREMENTS.md` (modified)
+- `IMPLEMENT.md` (modified)
+
+## Phase 13 — 디자인 폴리싱, 뷰어 편의 기능 및 상태 유지: done
+
+Refs: RQ-010, DC-19, DC-20, IC-16, IC-17, M-13
+
+#### 진입 기준
+- [x] Phase 12 완료 및 테스트 통과
+
+#### 구현 체크리스트
+- [x] 뷰어 헤더 개선: `"View"` 대신 실제 노트 제목 + 태그 칩 + 수정일(상대/절대 시간) 표시
+- [x] 사이드바 다이어트: 불필요 부제 제거, 로그인 완료 후 Auth 영역을 헤더 컴팩트 버튼으로 축소, 리스트 아이템에 수정일 표시
+- [x] 마크다운 뷰어 코드블록(`<pre>`) 우상단 `Copy` 버튼 추가 및 모바일 테이블 가로 스크롤 래퍼 보강
+- [x] 마크다운 뷰어 체크박스(`- [ ]` / `- [x]`) 라인 매핑(`data-task-line`) 및 클릭 즉시 토글 저장(미인증 가드 + 실패 시 원복) 구현
+- [x] URL 쿼리(`/?id=<noteId>`) 동기화 구현(열기/새로고침/뒤로가기/삭제 반영)
+- [x] 브라우저 `localStorage` 임시저장(`jmemo:draft:new` / `jmemo:draft:<id>`) 기록 및 복구/폐기 배너 구현(`DC-13` 준수, DB 자동저장 없음)
+
+#### 기본 테스트 코드
+- [x] 유닛 테스트: 마크다운 체크박스 라인 토글 순수 함수(체크/해제/들여쓰기/경계 케이스) 검증
+- [x] 유닛 테스트: `localStorage` 임시저장 저장/조회/삭제 헬퍼 검증
+- [x] UI 테스트: 뷰어 헤더 정보 표시, 코드블록 복사, 체크박스 클릭 토글(인증/미인증/실패 원복) 검증
+- [x] UI 테스트: URL `/?id=...` 자동 오픈 및 임시저장 복구/폐기 배너 동작 검증
+
+#### 완료 기준
+- [x] 뷰어/사이드바 디자인 개선과 코드복사, 체크박스 토글, URL 동기화, 임시저장 복구가 모두 회귀 없이 동작
+- [x] `pnpm test`, `pnpm run typecheck`, `pnpm run build` 통과
+
+Files:
+- `src/features/preview/task-checkbox.ts` (added)
+- `src/features/preview/markdown-render.ts` (modified)
+- `src/features/notes/draft-storage.ts` (added)
+- `src/features/notes/date-format.ts` (added)
+- `src/styles/app.css` (modified)
+- `src/app/notes-app.tsx` (modified)
+- `tests/unit/task-checkbox.test.ts` (added)
+- `tests/unit/draft-storage.test.ts` (added)
+- `tests/smoke/viewer-and-state.behavior.test.tsx` (added)
+- `REQUIREMENTS.md` (modified)
+- `IMPLEMENT.md` (modified)
+
+## Phase 14 — UX/모바일/검색 테스트 강화 및 통합 검증: done
+
+Refs: RQ-008, RQ-009, RQ-010, M-11, M-12, M-13
+
+#### 진입 기준
+- [x] Phase 11, 12, 13 구현 및 기본 테스트 모두 완료
+
+#### 구현 체크리스트
+- [x] Phase 11~13 교차 경계 시나리오 테스트 강화(모바일 작성 중 임시저장 → 새로고침 복구 → 저장, 검색 후 체크박스 토글, URL 직접 진입 후 모바일 목록 복귀)
+- [x] 프런트↔Express API 통합 테스트 확장(본문 AND 검색 + 정렬 + 체크박스 업데이트 + 이미지 업로드)
+- [x] `MANUAL_TEST_CHECKLIST.md` M-11 ~ M-13 검증 항목 최종 점검
+- [x] 전체 테스트(`pnpm test`), 타입체크(`pnpm run typecheck`), 프로덕션 빌드(`pnpm run build`) 통과 확인
+
+#### 완료 기준
+- [x] Phase 11~13 관련 자동 테스트 및 통합 테스트 전체 통과, 문서(`REQUIREMENTS.md`, `DESIGN.md`, `IMPLEMENT.md`, `MANUAL_TEST_CHECKLIST.md`) 동기화 완료
+
+Files:
+- `src/app/notes-app.tsx` (modified)
+- `src/features/editor/markdown-toolbar.ts` (modified)
+- `src/features/editor/monaco-vim-editor.tsx` (modified)
+- `src/features/notes/search-utils.ts` (modified)
+- `src/features/preview/markdown-render.ts` (modified)
+- `server/utils/note-utils.mjs` (modified)
+- `server/services/note-service.mjs` (modified)
+- `tests/unit/markdown-toolbar.test.ts` (modified)
+- `tests/unit/search-ranking.test.mjs` (modified)
+- `tests/smoke/mobile-editor.behavior.test.tsx` (modified)
+- `tests/smoke/viewer-and-state.behavior.test.tsx` (modified)
+- `tests/integration/ux-search-mobile.integration.test.tsx` (added)
+- `DESIGN.md` (modified)
+- `MANUAL_TEST_CHECKLIST.md` (modified)
+- `IMPLEMENT.md` (modified)
+
 ## 5. 중단/재개 체크리스트
 - [x] 마지막 완료 체크박스 위치를 이 문서에 반영
 - [x] 실패/보류 항목에 원인 1줄 기록
@@ -267,3 +422,10 @@
 - [x] `2026-02-22 06:59 UTC | Phase-9(partial) | done: write-mode layout switch(sidebar hidden + editor/preview split) + sticky footer utility classes + scroll/layout/footer/key-routing smoke tests | next: finish visual parity(tailwind migration, markdown typography, dark-tone tuning) | commit: (working tree, not committed yet)`
 - [x] `2026-02-22 07:01 UTC | Phase-9(partial) | done: markdown typography polish + dark theme color consistency tuning + tailwind utility class migration + full test/build pass | next: mobile/narrow-width behavior verification and manual parity sweep | commit: (working tree, not committed yet)`
 - [x] `2026-02-22 07:02 UTC | docs/manual-checklist update | done: added layout/footer/responsive manual test cases for Phase-9 closure | next: execute manual narrow-width validation and record PASS/FAIL evidence | commit: (working tree, not committed yet)`
+- [x] `2026-12-21 08:35 UTC | Phase-11~14 + review fixes | done: mobile single-pane & edit/preview tabs + adaptive plain/vim editor + full-text AND search/snippets/filters/Quick Switcher + viewer header/code-copy/task-checkbox/URL popstate/draft recovery + all doc-driven-reviewer-v1 Critical(4)/Warning(10) fixes | next: commit, push, and deploy | commit: (working tree, not committed yet)`
+
+## 7. Current Handoff
+- **Completed**: Phase 11~14 전체 구현 + `doc-driven-reviewer-v1` 일괄 코드 리뷰 Critical 4건 / Warning 10건 / 주요 Suggestion 모두 반영 및 재검증 완료.
+- **Next step**: 사용자 확인 후 커밋·푸시 및 운영 서버 배포(`dist/` 동기화 + `25086.jwmemo` 재기동).
+- **Blockers**: 없음.
+- **Latest commit SHA**: `4ed1ef5` (Phase 11~14 및 리뷰 반영 변경은 현재 working tree).

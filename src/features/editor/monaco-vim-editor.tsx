@@ -1,6 +1,11 @@
 import { mount, mountCallback, ref } from "lithent";
 import { state } from "lithent/helper";
 import { bindVimWriteCommands } from "./vim-commands";
+import {
+  applyMarkdownSnippet,
+  type MarkdownSnippetAction
+} from "./markdown-toolbar";
+import { detectPreferredEditorMode, type EditorMode } from "../../shared/viewport";
 
 type MonacoEditorModule = typeof import("monaco-editor/esm/vs/editor/editor.api");
 type MonacoVimModule = typeof import("monaco-vim");
@@ -22,6 +27,8 @@ type VimAdapterLike = {
 export type MonacoVimEditorProps = {
   value: string;
   onChange: (value: string) => void;
+  editorMode?: EditorMode;
+  onEditorModeChange?: (mode: EditorMode) => void;
   focusSignal?: number;
   onSave?: () => void;
   onSaveAndClose?: () => void | Promise<void>;
@@ -76,12 +83,25 @@ function toVimApi(module: MonacoVimModule | null) {
   } | null)?.VimMode?.Vim;
 }
 
+const TOOLBAR_ACTIONS: Array<{ action: MarkdownSnippetAction; label: string; title: string }> = [
+  { action: "heading", label: "H", title: "제목 (##)" },
+  { action: "bullet", label: "•", title: "목록 (-)" },
+  { action: "checkbox", label: "☐", title: "체크박스 (- [ ])" },
+  { action: "inlineCode", label: "<>", title: "인라인 코드 (`)" },
+  { action: "codeBlock", label: "{ }", title: "코드 블록 (```)" },
+  { action: "link", label: "🔗", title: "링크 ([text](url))" }
+];
+
 export const MonacoVimEditor = mount<MonacoVimEditorProps>((renew, props) => {
   const hostRef = ref<HTMLDivElement | null>(null);
   const statusRef = ref<HTMLDivElement | null>(null);
   const fallbackInputRef = ref<HTMLTextAreaElement | null>(null);
+  const fileInputRef = ref<HTMLInputElement | null>(null);
 
-  const fallbackMode = state(true, renew);
+  const internalMode = state<EditorMode>(props.editorMode ?? detectPreferredEditorMode(), renew);
+  const monacoReady = state(false, renew);
+  const monacoLoading = state(false, renew);
+  const monacoLoadFailed = state(false, renew);
   const uploading = state(false, renew);
   const localMessage = state("", renew);
 
@@ -96,6 +116,10 @@ export const MonacoVimEditor = mount<MonacoVimEditorProps>((renew, props) => {
   let pendingFocus = false;
   let pendingForceNormalMode = false;
   let lastFocusSignal = Number(props.focusSignal ?? 0) - 1;
+
+  const getActiveMode = (): EditorMode => props.editorMode ?? internalMode.v;
+
+  const isPlainActive = () => getActiveMode() === "plain" || !monacoReady.v;
 
   const updateCursorFromFallback = () => {
     const element = fallbackInputRef.value;
@@ -117,10 +141,10 @@ export const MonacoVimEditor = mount<MonacoVimEditorProps>((renew, props) => {
 
     const start = textarea.selectionStart ?? textarea.value.length;
     const end = textarea.selectionEnd ?? start;
-    const updatedText = insertAtSelection(textarea.value, start, end, markdownText);
+    const updatedText = insertAtSelection(textarea.value, end, end, markdownText);
     props.onChange(updatedText);
 
-    const cursor = start + markdownText.length;
+    const cursor = end + markdownText.length;
     requestAnimationFrame(() => {
       const input = fallbackInputRef.value;
       if (!input) {
@@ -155,7 +179,66 @@ export const MonacoVimEditor = mount<MonacoVimEditorProps>((renew, props) => {
     editor.focus();
   };
 
-  const handleImageDrop = async (file: File) => {
+  const handleToolbarSnippet = (action: MarkdownSnippetAction) => {
+    if (isPlainActive()) {
+      const textarea = fallbackInputRef.value;
+      const currentValue = textarea ? textarea.value : String(props.value ?? "");
+      const start = textarea?.selectionStart ?? currentValue.length;
+      const end = textarea?.selectionEnd ?? start;
+      const result = applyMarkdownSnippet(currentValue, start, end, action);
+
+      props.onChange(result.nextValue);
+      requestAnimationFrame(() => {
+        const input = fallbackInputRef.value;
+        if (!input) {
+          return;
+        }
+        input.focus();
+        input.selectionStart = result.selectionStart;
+        input.selectionEnd = result.selectionEnd;
+        props.onCursorLineChange?.(lineNumberFromOffset(input.value, result.selectionStart));
+      });
+      return;
+    }
+
+    if (!editor || !monacoEditorModule) {
+      return;
+    }
+
+    const model = editor.getModel();
+    const selection = editor.getSelection();
+    if (!model || !selection) {
+      return;
+    }
+
+    const currentValue = model.getValue();
+    const startOffset = model.getOffsetAt({
+      lineNumber: selection.startLineNumber,
+      column: selection.startColumn
+    });
+    const endOffset = model.getOffsetAt({
+      lineNumber: selection.endLineNumber,
+      column: selection.endColumn
+    });
+
+    const result = applyMarkdownSnippet(currentValue, startOffset, endOffset, action);
+    const fullRange = model.getFullModelRange();
+    editor.executeEdits("markdown-toolbar", [{ range: fullRange, text: result.nextValue }]);
+
+    const nextStartPos = model.getPositionAt(result.selectionStart);
+    const nextEndPos = model.getPositionAt(result.selectionEnd);
+    editor.setSelection(
+      new monacoEditorModule.Selection(
+        nextStartPos.lineNumber,
+        nextStartPos.column,
+        nextEndPos.lineNumber,
+        nextEndPos.column
+      )
+    );
+    editor.focus();
+  };
+
+  const handleImageFile = async (file: File) => {
     if (!props.onImageUpload) {
       return;
     }
@@ -165,18 +248,27 @@ export const MonacoVimEditor = mount<MonacoVimEditorProps>((renew, props) => {
 
     try {
       const filepath = await props.onImageUpload(file);
+      if (unmounted) {
+        return;
+      }
+
       const markdownText = buildImageMarkdown(filepath, file.name);
 
-      if (fallbackMode.v) {
+      if (isPlainActive()) {
         insertIntoFallback(markdownText);
       } else {
         insertIntoMonaco(markdownText);
       }
     } catch (error) {
+      if (unmounted) {
+        return;
+      }
       localMessage.v = error instanceof Error ? error.message : String(error);
       props.onUploadError?.(error);
     } finally {
-      uploading.v = false;
+      if (!unmounted) {
+        uploading.v = false;
+      }
     }
   };
 
@@ -197,7 +289,7 @@ export const MonacoVimEditor = mount<MonacoVimEditorProps>((renew, props) => {
   };
 
   const focusEditorSurface = (forceNormalMode = false) => {
-    if (fallbackMode.v) {
+    if (isPlainActive()) {
       const textarea = fallbackInputRef.value;
       if (!textarea) {
         return false;
@@ -260,7 +352,7 @@ export const MonacoVimEditor = mount<MonacoVimEditorProps>((renew, props) => {
   };
 
   const syncEditorFromProp = () => {
-    if (!editor || fallbackMode.v) {
+    if (!editor || isPlainActive()) {
       return;
     }
 
@@ -287,92 +379,141 @@ export const MonacoVimEditor = mount<MonacoVimEditorProps>((renew, props) => {
     syncingFromProps = false;
   };
 
-  mountCallback(() => {
-    props.onCursorLineChange?.(1);
-    requestEditorFocus(true);
+  const ensureMonacoInitialized = async () => {
+    if (editor || monacoLoading.v || monacoLoadFailed.v || unmounted) {
+      return;
+    }
 
     if (!isMonacoRuntimeAvailable()) {
-      fallbackMode.v = true;
       return;
     }
 
     const hostElement = hostRef.value;
     if (!hostElement) {
-      fallbackMode.v = true;
       return;
     }
 
-    void (async () => {
-      try {
-        const [monacoLoaded, monacoVimLoaded] = await Promise.all([
-          import("monaco-editor/esm/vs/editor/editor.api"),
-          import("monaco-vim"),
-          import("monaco-editor/min/vs/editor/editor.main.css"),
-          import("monaco-editor/esm/vs/editor/contrib/linesOperations/browser/linesOperations.js")
-        ]);
+    monacoLoading.v = true;
+    try {
+      const [monacoLoaded, monacoVimLoaded] = await Promise.all([
+        import("monaco-editor/esm/vs/editor/editor.api"),
+        import("monaco-vim"),
+        import("monaco-editor/min/vs/editor/editor.main.css"),
+        import("monaco-editor/esm/vs/editor/contrib/linesOperations/browser/linesOperations.js")
+      ]);
 
-        if (unmounted) {
-          return;
-        }
+      if (unmounted) {
+        return;
+      }
 
-        monacoEditorModule = monacoLoaded;
-        monacoVimModule = monacoVimLoaded;
+      monacoEditorModule = monacoLoaded;
+      monacoVimModule = monacoVimLoaded;
 
-        bindVimWriteCommands(
-          {
-            Vim: (monacoVimModule as { VimMode?: { Vim?: unknown } }).VimMode?.Vim as {
-              defineEx?: (name: string, shortName: string, callback: () => void) => void;
-            }
-          },
-          {
-            onSave: props.onSave,
-            onSaveAndClose: props.onSaveAndClose,
-            onQuit: props.onQuit
+      bindVimWriteCommands(
+        {
+          Vim: (monacoVimModule as { VimMode?: { Vim?: unknown } }).VimMode?.Vim as {
+            defineEx?: (name: string, shortName: string, callback: () => void) => void;
           }
-        );
+        },
+        {
+          onSave: props.onSave,
+          onSaveAndClose: props.onSaveAndClose,
+          onQuit: props.onQuit
+        }
+      );
 
-        editor = monacoLoaded.editor.create(hostElement, {
-          value: String(props.value ?? ""),
-          language: "markdown",
-          theme: "vs-dark",
-          automaticLayout: true,
-          minimap: { enabled: false },
-          fontSize: 14,
-          lineNumbersMinChars: 4,
-          lineHeight: 22,
-          scrollBeyondLastLine: false,
-          wordWrap: "on"
-        });
+      editor = monacoLoaded.editor.create(hostElement, {
+        value: String(props.value ?? ""),
+        language: "markdown",
+        theme: "vs-dark",
+        automaticLayout: true,
+        minimap: { enabled: false },
+        fontSize: 14,
+        lineNumbersMinChars: 4,
+        lineHeight: 22,
+        scrollBeyondLastLine: false,
+        wordWrap: "on"
+      });
 
-        disposables.push(
-          editor.onDidChangeModelContent(() => {
-            if (syncingFromProps || !editor) {
-              return;
-            }
+      disposables.push(
+        editor.onDidChangeModelContent(() => {
+          if (syncingFromProps || !editor) {
+            return;
+          }
 
-            props.onChange(editor.getValue());
-          }),
-          editor.onDidChangeCursorPosition((event: { position: { lineNumber: number } }) => {
-            props.onCursorLineChange?.(event.position.lineNumber);
-          })
-        );
+          props.onChange(editor.getValue());
+        }),
+        editor.onDidChangeCursorPosition((event: { position: { lineNumber: number } }) => {
+          props.onCursorLineChange?.(event.position.lineNumber);
+        })
+      );
 
-        editor.addCommand(monacoLoaded.KeyMod.CtrlCmd | monacoLoaded.KeyCode.KeyS, () => {
-          props.onSave?.();
-        });
+      editor.addCommand(monacoLoaded.KeyMod.CtrlCmd | monacoLoaded.KeyCode.KeyS, () => {
+        props.onSave?.();
+      });
 
-        const statusNode = statusRef.value;
-        vimAdapter = monacoVimLoaded.initVimMode(editor, statusNode ?? null);
-        fallbackMode.v = false;
+      const statusNode = statusRef.value;
+      vimAdapter = monacoVimLoaded.initVimMode(editor, statusNode ?? null);
+      monacoReady.v = true;
+
+      if (getActiveMode() === "vim") {
         ensureVimNormalMode();
+        requestAnimationFrame(() => {
+          editor?.layout();
+        });
         requestEditorFocusAfterWriteEnter();
         props.onCursorLineChange?.(editor.getPosition()?.lineNumber ?? 1);
-      } catch (error) {
-        fallbackMode.v = true;
-        localMessage.v = "Monaco를 불러오지 못해 기본 입력 모드로 전환되었습니다.";
-        props.onUploadError?.(error);
       }
-    })();
+    } catch {
+      if (unmounted) {
+        return;
+      }
+      monacoLoadFailed.v = true;
+      internalMode.v = "plain";
+      props.onEditorModeChange?.("plain");
+      localMessage.v = "Monaco를 불러오지 못해 일반 입력 모드로 전환되었습니다.";
+    } finally {
+      if (!unmounted) {
+        monacoLoading.v = false;
+      }
+    }
+  };
+
+  const setEditorMode = (nextMode: EditorMode) => {
+    internalMode.v = nextMode;
+    props.onEditorModeChange?.(nextMode);
+
+    if (nextMode === "vim") {
+      monacoLoadFailed.v = false;
+      localMessage.v = "";
+      if (editor) {
+        syncingFromProps = true;
+        editor.setValue(String(props.value ?? ""));
+        syncingFromProps = false;
+        requestAnimationFrame(() => {
+          editor?.layout();
+          requestEditorFocus(true);
+        });
+      } else {
+        void ensureMonacoInitialized();
+      }
+      return;
+    }
+
+    requestAnimationFrame(() => {
+      requestEditorFocus(false);
+    });
+  };
+
+  mountCallback(() => {
+    props.onCursorLineChange?.(1);
+    const initialMode = getActiveMode();
+    if (initialMode === "vim") {
+      requestEditorFocus(true);
+      void ensureMonacoInitialized();
+    } else {
+      requestEditorFocus(false);
+    }
 
     return () => {
       unmounted = true;
@@ -389,12 +530,22 @@ export const MonacoVimEditor = mount<MonacoVimEditorProps>((renew, props) => {
   });
 
   return () => {
+    const activeMode = getActiveMode();
+    const showPlain = activeMode === "plain" || !monacoReady.v;
+
+    if (activeMode === "vim" && !monacoReady.v && !monacoLoading.v && !monacoLoadFailed.v) {
+      void ensureMonacoInitialized();
+    }
+
     syncEditorFromProp();
     const focusSignal = Number(props.focusSignal ?? 0);
     if (focusSignal !== lastFocusSignal) {
       lastFocusSignal = focusSignal;
-      requestEditorFocus(true);
+      requestEditorFocus(activeMode === "vim");
     }
+
+    const toolbarButtonClass =
+      "editor-toolbar-btn rounded-md border border-slate-700 bg-slate-800/90 px-2 py-1 font-mono text-xs text-slate-200 transition cursor-pointer hover:border-slate-500 hover:bg-slate-700 disabled:cursor-not-allowed disabled:opacity-50";
 
     return (
       <div
@@ -409,16 +560,96 @@ export const MonacoVimEditor = mount<MonacoVimEditorProps>((renew, props) => {
             return;
           }
 
-          void handleImageDrop(file);
+          void handleImageFile(file);
         }}
       >
+        <div className="editor-toolbar flex flex-wrap items-center justify-between gap-1.5 rounded-lg border border-slate-700/80 bg-slate-950/70 px-2 py-1.5">
+          <div className="flex flex-wrap items-center gap-1">
+            {TOOLBAR_ACTIONS.map((item) => (
+              <button
+                key={item.action}
+                type="button"
+                className={toolbarButtonClass}
+                data-md-action={item.action}
+                title={item.title}
+                onClick={() => handleToolbarSnippet(item.action)}
+              >
+                {item.label}
+              </button>
+            ))}
+            {props.onImageUpload ? (
+              <>
+                <input
+                  ref={fileInputRef}
+                  type="file"
+                  accept="image/jpeg,image/png,image/gif,image/webp"
+                  className="editor-image-file-input hidden"
+                  onChange={(event: Event) => {
+                    const input = event.target as HTMLInputElement;
+                    const file = input.files?.[0];
+                    input.value = "";
+                    if (!file) {
+                      return;
+                    }
+                    void handleImageFile(file);
+                  }}
+                />
+                <button
+                  type="button"
+                  className={toolbarButtonClass}
+                  data-md-action="image"
+                  title="이미지 첨부"
+                  disabled={uploading.v}
+                  onClick={() => {
+                    fileInputRef.value?.click();
+                  }}
+                >
+                  {uploading.v ? "업로드..." : "📷 이미지"}
+                </button>
+              </>
+            ) : null}
+          </div>
+
+          <div
+            className="editor-mode-toggle inline-flex rounded-md border border-slate-700 bg-slate-900 p-0.5 text-xs"
+            data-editor-mode-toggle
+          >
+            <button
+              type="button"
+              className={`rounded px-2 py-0.5 transition cursor-pointer ${
+                activeMode === "plain"
+                  ? "bg-blue-500 text-slate-50 font-medium"
+                  : "text-slate-300 hover:text-slate-100"
+              }`}
+              data-editor-mode="plain"
+              aria-pressed={activeMode === "plain"}
+              onClick={() => setEditorMode("plain")}
+            >
+              일반
+            </button>
+            <button
+              type="button"
+              className={`rounded px-2 py-0.5 transition cursor-pointer ${
+                activeMode === "vim"
+                  ? "bg-blue-500 text-slate-50 font-medium"
+                  : "text-slate-300 hover:text-slate-100"
+              }`}
+              data-editor-mode="vim"
+              aria-pressed={activeMode === "vim"}
+              onClick={() => setEditorMode("vim")}
+            >
+              Vim
+            </button>
+          </div>
+        </div>
+
         <div
-          className={`monaco-editor-host min-h-[200px] flex-1 w-full overflow-hidden rounded-lg border border-slate-600 ${fallbackMode.v ? "hidden" : ""}`}
+          className={`monaco-editor-host min-h-[200px] flex-1 w-full overflow-hidden rounded-lg border border-slate-600 ${showPlain ? "hidden" : ""}`}
           ref={hostRef}
         />
         <textarea
           ref={fallbackInputRef}
-          className={`note-input min-h-[200px] flex-1 w-full resize-y rounded-lg border border-slate-600 bg-slate-900 px-3 py-2 font-mono text-sm leading-6 text-slate-100 outline-none transition focus:border-blue-400 focus:ring-2 focus:ring-blue-500/30 ${fallbackMode.v ? "" : "hidden"}`}
+          className={`note-input min-h-[200px] flex-1 w-full resize-none rounded-lg border border-slate-600 bg-slate-900 px-3 py-2 font-mono text-sm leading-6 text-slate-100 outline-none transition focus:border-blue-400 focus:ring-2 focus:ring-blue-500/30 ${showPlain ? "" : "hidden"}`}
           value={props.value}
           onInput={(event: InputEvent) => {
             props.onChange((event.target as HTMLTextAreaElement).value);
@@ -433,8 +664,15 @@ export const MonacoVimEditor = mount<MonacoVimEditorProps>((renew, props) => {
             }
           }}
         />
-        <div className="monaco-vim-status min-h-[22px] font-mono text-xs text-slate-400" ref={statusRef}>
-          {fallbackMode.v ? "Fallback editor mode (Vim disabled)" : "Vim mode ready"}
+        <div
+          className="monaco-vim-status min-h-[22px] font-mono text-xs text-slate-400"
+          ref={statusRef}
+        >
+          {activeMode === "plain"
+            ? "일반 편집 모드 (Vim OFF)"
+            : monacoReady.v
+              ? "Vim mode ready"
+              : "Fallback editor mode (Vim disabled)"}
         </div>
         {uploading.v ? <div className="hint text-sm text-slate-400">Uploading image...</div> : null}
         {localMessage.v ? <div className="hint text-sm text-slate-400">{localMessage.v}</div> : null}

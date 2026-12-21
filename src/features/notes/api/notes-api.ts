@@ -3,6 +3,7 @@ import type {
   NoteDetail,
   NoteId,
   NotesApiErrorPayload,
+  NoteSortKey,
   NotesPage,
   NoteSummary
 } from "../types";
@@ -16,6 +17,7 @@ type ApiErrorResponse = {
 
 type ListQuery = {
   searchString?: string;
+  sort?: NoteSortKey;
   page?: number;
   pageSize?: number;
 };
@@ -151,7 +153,8 @@ export const notesApi: NotesApi = {
 
   async listNotes(query = {}) {
     const path = `/jnote/read${buildQueryString({
-      searchString: query.searchString
+      searchString: query.searchString,
+      sort: query.sort
     })}`;
     const result = await requestJson<NoteSummary[] | NotesPage>(path);
 
@@ -165,6 +168,7 @@ export const notesApi: NotesApi = {
   async listNotesPaged(query = {}) {
     const path = `/jnote/read${buildQueryString({
       searchString: query.searchString,
+      sort: query.sort,
       page: query.page,
       pageSize: query.pageSize
     })}`;
